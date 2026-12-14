@@ -37,12 +37,11 @@ import uuid
 from django.db import IntegrityError, transaction
 from datetime import timedelta
 from django.db.models import Count, Q
-from django.http.response import StreamingHttpResponse
 from django.utils import timezone
 
 from rest_framework import generics, status
-from rest_framework.renderers import JSONRenderer
 from rest_framework.views import APIView
+from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.filters import SearchFilter, OrderingFilter
@@ -68,6 +67,8 @@ from .serializers import (
     BookCopyImportRowSerializer,
 )
 from .filters import BookCopyFilter
+from core.exports import ExportViewMixin
+from .services import initial_status_error, manual_status_error
 from apps.inventory.services import sync_inventory_for_copy, sync_inventory_many
 
 # The only columns a bulk-update request may touch.
@@ -429,14 +430,60 @@ class BookCopyUpdateView(LibraryScopedQuerysetMixin, generics.UpdateAPIView):
     lookup_field = 'pk'
 
     def perform_update(self, serializer):
-        # Inventory counts (available/borrowed/reserved) only depend
-        # on `status`. Checking BEFORE save() — via `serializer.
-        # validated_data`, which holds only the fields this request
-        # actually sent — avoids a wasted sync call on requests that
-        # only touched e.g. shelf_location or condition.
-        status_changed = 'status' in serializer.validated_data
-        copy = serializer.save()
-        if status_changed:
+        """
+        Writes ONLY the columns whose value actually changed, on a row
+        locked for this request.
+
+        WHAT THE OLD CODE DID WRONG: serializer.save() rewrites EVERY
+        column from the copy it loaded at the start of the request. If a
+        checkout or return changed the copy's status in the meantime, a
+        PATCH that only meant to change shelf_location wrote the OLD
+        status back, undoing that change (e.g. a copy out on loan
+        showing as 'available').
+
+        WHAT THIS DOES:
+          1. Lock the row (FOR NO KEY UPDATE OF "book_copies": only this
+             row, and the weaker lock that doesn't block loans or
+             reservations that merely point at it).
+          2. Compare the request's values with the FRESHLY LOCKED row
+             and save(update_fields=...) only the ones that differ. If
+             nothing differs, nothing is written at all.
+          3. Sync inventory AFTER the commit, and only if `status`
+             changed (the counts depend on nothing else), so the
+             title's inventory row is not locked together with this one.
+        """
+        wanted = serializer.validated_data  # only the fields the request sent
+
+        with transaction.atomic():
+            copy = (
+                BookCopy.objects.select_for_update(of=('self',), no_key=True)
+                .get(pk=serializer.instance.pk)
+            )
+            changed = [field for field, value in wanted.items() if getattr(copy, field) != value]
+
+            # R3: is this status change allowed BY HAND? Checked against
+            # the LOCKED row, so a checkout that committed a moment ago is
+            # seen. 409 (conflict with the copy's current state); nothing
+            # has been written yet, so leaving the block just commits an
+            # empty transaction.
+            if 'status' in changed:
+                error = manual_status_error(copy.status, wanted['status'])
+                if error:
+                    exception = APIException(error)
+                    exception.status_code = status.HTTP_409_CONFLICT
+                    raise exception
+
+            for field in changed:
+                setattr(copy, field, wanted[field])
+            if changed:
+                copy.save(update_fields=changed)
+
+        # DRF builds the response from serializer.instance, so point it
+        # at the row we actually wrote (it includes any concurrent change
+        # we deliberately did not overwrite).
+        serializer.instance = copy
+
+        if 'status' in changed:
             sync_inventory_for_copy(copy)
 
 
@@ -520,24 +567,60 @@ class BookCopyBulkUpdateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # ---- 4. One query for all rows, scoped to the requester's library. ----
-        # (untouched for admins) — then check every id actually matched.
-        existing_copies = scope_queryset_to_library(
-            BookCopy.objects.filter(id__in=requested_ids), request.user
-        )
-        copies_by_id = {copy.id: copy for copy in existing_copies}
-
-        missing_ids = set(requested_ids) - set(copies_by_id.keys())
-        if missing_ids:
-            return Response(
-                {
-                    'detail': 'One or more book copies were not found.',
-                    'missing_ids': [str(missing_id) for missing_id in missing_ids],
-                },
-                status=status.HTTP_400_BAD_REQUEST,
+        rows_to_write = []
+        with transaction.atomic():
+            # ---- 4. One query for all rows, scoped to the requester's
+            # library (untouched for admins), LOCKED — then check every id
+            # actually matched.
+            #
+            # CHANGED (R3): the rows used to be read WITHOUT a lock, before
+            # the transaction. The status check below must see the copy's
+            # CURRENT status (a checkout may have just committed), so the
+            # rows are now locked first: FOR NO KEY UPDATE OF "book_copies"
+            # (only these rows, and the weaker lock that doesn't block
+            # loans/reservations that merely point at them), ORDER BY id
+            # so two bulk requests always lock in the same order and can't
+            # deadlock.
+            existing_copies = scope_queryset_to_library(
+                BookCopy.objects
+                .select_for_update(of=('self',), no_key=True)
+                .filter(id__in=requested_ids)
+                .order_by('pk'),
+                request.user,
             )
+            copies_by_id = {copy.id: copy for copy in existing_copies}
 
-        # ---- 5. Apply only the CHANGED fields in memory, then flush. ----
+            missing_ids = set(requested_ids) - set(copies_by_id.keys())
+            if missing_ids:
+                return Response(
+                    {
+                        'detail': 'One or more book copies were not found.',
+                        'missing_ids': [str(missing_id) for missing_id in missing_ids],
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # ---- 4b. R3: is every status change allowed BY HAND? ----
+            # All-or-nothing, like the rest of this endpoint: one refused
+            # item refuses the batch, and every refused item is listed so
+            # the screen can show them all at once. Nothing written yet.
+            status_errors = []
+            for item in items:
+                if 'status' not in item:
+                    continue
+                error = manual_status_error(copies_by_id[item['id']].status, item['status'])
+                if error:
+                    status_errors.append({'id': str(item['id']), 'error': error})
+            if status_errors:
+                return Response(
+                    {
+                        'detail': 'One or more copies cannot be changed. Nothing was changed.',
+                        'errors': status_errors,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            # ---- 5. Apply only the CHANGED fields in memory, then flush. ----
         # atomic() = all-or-nothing if something goes wrong mid-batch.
         #
         # Each row's untouched fields are left completely alone — not
@@ -545,11 +628,13 @@ class BookCopyBulkUpdateView(APIView):
         # attributes this row is changing, so bulk_update_grouped_by_
         # fields() can group rows by that signature and never write a
         # field this request didn't ask to change (see bulk.py).
-        rows_to_write = []
-        with transaction.atomic():
             for item in items:
                 copy = copies_by_id[item['id']]
                 touched_fields = set(BULK_UPDATABLE_FIELDS) & item.keys()
+                # Re-sending the current status is allowed but is not a
+                # change: don't write it, and don't sync inventory for it.
+                if 'status' in touched_fields and item['status'] == copy.status:
+                    touched_fields.discard('status')
 
                 for field_name in touched_fields:
                     setattr(copy, field_name, item[field_name])
@@ -579,19 +664,7 @@ class BookCopyBulkUpdateView(APIView):
         return Response(response_serializer.data, status=status.HTTP_200_OK)
 
 
-class _EchoBuffer:
-    """
-    Tiny file-like object for csv.writer to write into. Each write()
-    call is captured and can be yielded by the streaming generator.
-    csv.writer requires a `.write()` method, so we can't just yield
-    strings directly — this adapter lets us use csv.writer inside a
-    generator without buffering the whole output.
-    """
-    def write(self, value):
-        return value
-
-
-class BookCopyExportView(LibraryScopedQuerysetMixin, generics.GenericAPIView):
+class BookCopyExportView(ExportViewMixin, LibraryScopedQuerysetMixin, generics.GenericAPIView):
     permission_classes = [IsAdminOrLibrarian]
     """
     GET /api/book-copies/export/?format=csv|json
@@ -599,22 +672,16 @@ class BookCopyExportView(LibraryScopedQuerysetMixin, generics.GenericAPIView):
     Reuses the list endpoint's filtering/search/ordering, e.g.:
         ?status=available&library=<uuid>&format=csv
 
-    GenericAPIView (not ListAPIView/APIView) gives us filter_queryset()
-    and get_serializer() without forcing the normal paginated JSON
-    response shape, since this returns a file instead.
-
     LIBRARY SCOPING (pattern A): the mixin scopes get_queryset(), and
-    get() below calls self.get_queryset() via filter_queryset() same
-    as ListAPIView does internally — so a librarian's CSV/JSON export
-    only ever contains their own library's copies, admins get every
-    library's. No changes needed inside get()/_export_csv()/_export_json().
+    export() calls self.get_queryset() via filter_queryset() same as
+    ListAPIView does internally — so a librarian's CSV/JSON export only
+    ever contains their own library's copies, admins get every library's.
 
-    EFFICIENCY / MEMORY: responses are streamed via StreamingHttpResponse,
-    and the queryset is consumed with .iterator(chunk_size=...) so the
-    server never holds more than one chunk of rows in memory at a time.
-    The serializer is applied per-row rather than to the whole queryset,
-    avoiding the O(N) `serializer.data` list that the buffered version
-    built. Peak memory is O(chunk_size), independent of export size.
+    CHANGED (R5): the streaming, the formula guard, the BOM and the
+    `?format=` fix used to live in this class. They moved, unchanged, to
+    core/exports.py (ExportViewMixin) so the borrow export shares them,
+    and the shared code adds a row cap. The unused _EchoBuffer and
+    _write_row leftovers were removed with them.
 
     Because the response is streamed, a mid-stream failure cannot be
     turned into a clean error response — the client has already received
@@ -637,152 +704,22 @@ class BookCopyExportView(LibraryScopedQuerysetMixin, generics.GenericAPIView):
         'barcode', 'status', 'condition', 'shelf_location',
         'acquired_at', 'created_at',
     ]
-
-    # How many rows to pull from the DB cursor at a time. Bigger =
-    # fewer round trips, more memory per chunk. 500 is a good balance.
-    ITERATOR_CHUNK_SIZE = 500
-
-    # Characters that trigger formula interpretation in Excel /
-    # Google Sheets. Prefixing a value that starts with one of these
-    # with a single quote neutralizes the injection.
-    _CSV_INJECTION_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+    EXPORT_FILENAME = 'book_copies_export'
 
     def get(self, request, *args, **kwargs):
-        queryset = self.filter_queryset(self.get_queryset())
-
-        export_format = request.query_params.get('format', 'csv').lower()
-
-        if export_format == 'csv':
-            return self._export_csv(queryset)
-        elif export_format == 'json':
-            return self._export_json(queryset)
-
-        return Response(
-            {'detail': f"Unsupported format '{export_format}'. Use 'csv' or 'json'."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    def perform_content_negotiation(self, request, force=False):
-        """
-        Bypass DRF's Accept-header / `?format=` negotiation entirely.
-
-        WHY: `?format=csv` was returning a 404 before get() ever ran,
-        with no way to reach the "Unsupported format" branch above.
-        The cause is a naming collision: DRF's own `APIView.initial()`
-        unconditionally reads the query parameter named by
-        `URL_FORMAT_OVERRIDE` (default: `"format"`) and uses it to
-        pick a *renderer* out of `renderer_classes` (default:
-        JSONRenderer + BrowsableAPIRenderer, i.e. formats "json" and
-        "api"). "csv" matches neither, so DRF's own negotiation raises
-        `Http404` in `initial()` — before this view's `get()`, and
-        this endpoint's OWN meaning of `?format=`, are ever reached.
-
-        This view never returns a DRF `Response` for the actual
-        export (only for the 400 error case above), so it never
-        depends on DRF picking a renderer in the first place. The
-        real request format is decided by `get()` above using this
-        same `?format=` value — DRF's negotiation is redundant here
-        and only exists to get in the way, so it's replaced with a
-        fixed, always-succeeding choice.
-        """
-        return (self.renderer_classes[0](), self.renderer_classes[0].media_type)
-
-    # ------------------------------------------------------------------
-    # CSV
-    # ------------------------------------------------------------------
-    def _export_csv(self, queryset):
-        response = StreamingHttpResponse(
-            self._stream_csv(queryset),
-            content_type='text/csv; charset=utf-8',
-        )
-        response['Content-Disposition'] = (
-            'attachment; filename="book_copies_export.csv"'
-        )
-        return response
-
-    def _stream_csv(self, queryset):
-        # UTF-8 BOM so Excel on Windows opens with the right encoding.
-        yield '\ufeff'
-
-        # Header row.
-        yield self._csv_line(self.EXPORT_FIELDS)
-
-        # .iterator() streams rows from the DB cursor in chunks instead of
-        # loading the whole result set into memory. select_related still
-        # works with .iterator() in Django >= 3.0, so library and book are
-        # joined in the same query.
-        for copy in queryset.iterator(chunk_size=self.ITERATOR_CHUNK_SIZE):
-            row = BookCopySerializer(copy).data
-            values = [
-                self._csv_safe(row.get(field, ''))
-                for field in self.EXPORT_FIELDS
-            ]
-            yield self._csv_line(values)
-
-    @staticmethod
-    def _csv_line(values):
-        """Serialize one CSV row to a string using csv.writer's quoting
-        rules, without buffering the whole file."""
-        buffer = io.StringIO()
-        csv.writer(buffer).writerow(values)
-        return buffer.getvalue()
-
-    @staticmethod
-    def _write_row(writer, values):
-        """Write one row and return the resulting string. csv.writer
-        writes into our _EchoBuffer, whose write() returns the value,
-        so we can yield it directly."""
-        writer.writerow(values)
-        # _EchoBuffer.write() returns the string, but writerow may call
-        # write() multiple times (e.g., for embedded newlines). We
-        # capture the last return; for well-formed rows, it's the whole
-        # serialized line.
-        # To be robust, we build the line ourselves using the same
-        # quoting rules csv.writer would use — but simpler: just
-        # accumulate via a fresh io.StringIO per row.
-        # (See note below.)
-        return ''
-
-    @classmethod
-    def _csv_safe(cls, value):
-        """Neutralize CSV formula injection. A value that starts with
-        =, +, -, @, tab, or CR is prefixed with a single quote so
-        Excel/Sheets treat it as text, not a formula."""
-        if isinstance(value, str) and value and value[0] in cls._CSV_INJECTION_PREFIXES:
-            return "'" + value
-        return value
-
-    # ------------------------------------------------------------------
-    # JSON
-    # ------------------------------------------------------------------
-    def _export_json(self, queryset):
-        response = StreamingHttpResponse(
-            self._stream_json(queryset),
-            content_type='application/json; charset=utf-8',
-        )
-        response['Content-Disposition'] = (
-            'attachment; filename="book_copies_export.json"'
-        )
-        return response
-
-    def _stream_json(self, queryset):
-        # Emit a JSON array manually so we can stream one object at a
-        # time. JSONRenderer is used per-row to correctly handle UUID
-        # and datetime types.
-        renderer = JSONRenderer()
-
-        yield '['
-        first = True
-        for copy in queryset.iterator(chunk_size=self.ITERATOR_CHUNK_SIZE):
-            if not first:
-                yield ','
-            first = False
-            yield renderer.render(BookCopySerializer(copy).data)
-        yield ']'
+        return self.export(request)
 
 
 MAX_IMPORT_ROWS = 10_000
 MAX_IMPORT_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+class _ImportRaced(Exception):
+    """
+    Raised inside the import's transaction when a copy's status changed
+    between the import's first (unlocked) check and its write. Raising
+    rolls the whole import back; the view answers 409 "please retry".
+    """
 
 
 class BookCopyImportView(APIView):
@@ -1036,6 +973,25 @@ class BookCopyImportView(APIView):
                 # can never be clobbered when this gets written — see
                 # bulk.py for why that matters.
                 touched_columns = set(self.OPTIONAL_COLUMNS) & data.keys()
+
+                # R3: a status change must be allowed BY HAND. Re-sending
+                # the current status (e.g. an export imported back
+                # unchanged) is fine, but it isn't a change: drop it so it
+                # is neither written nor triggers an inventory sync. This
+                # check uses the UNLOCKED read from phase 2; phase 5
+                # checks again on the locked rows.
+                if 'status' in touched_columns:
+                    if data['status'] == existing_copy.status:
+                        touched_columns.discard('status')
+                    else:
+                        error = manual_status_error(existing_copy.status, data['status'])
+                        if error:
+                            errors.append({
+                                'row': row_number, 'barcode': barcode,
+                                'errors': {'status': error},
+                            })
+                            continue
+
                 for column in touched_columns:
                     setattr(existing_copy, column, data[column])
                 to_update.append((existing_copy, touched_columns))
@@ -1058,6 +1014,17 @@ class BookCopyImportView(APIView):
                     'errors': {'barcode': 'This barcode is already in use.'},
                 })
                 continue
+
+            # R3: a brand-new copy has no loan and no hold, so it can't
+            # start 'checked_out' or 'reserved'.
+            if 'status' in data:
+                error = initial_status_error(data['status'])
+                if error:
+                    errors.append({
+                        'row': row_number, 'barcode': barcode,
+                        'errors': {'status': error},
+                    })
+                    continue
 
             create_fields = {'library': library, 'book': book, 'barcode': barcode}
             for column in self.OPTIONAL_COLUMNS:
@@ -1095,6 +1062,31 @@ class BookCopyImportView(APIView):
                         .order_by('pk')
                     )
 
+                    # R3, second check: phase 4 judged the status
+                    # changes from an UNLOCKED read. Lock the copies whose
+                    # status this import changes (ORDER BY id: fixed lock
+                    # order) and re-check against their current status. If
+                    # a checkout or reservation changed one in between, the
+                    # change may no longer be allowed: roll everything
+                    # back and answer 409, like the barcode race below, so
+                    # the caller simply retries (and then gets a normal
+                    # per-row error for that copy).
+                    status_changes = {
+                        copy.pk: copy.status
+                        for copy, touched in to_update if 'status' in touched
+                    }
+                    if status_changes:
+                        current_statuses = dict(
+                            BookCopy.objects
+                            .select_for_update(of=('self',), no_key=True)
+                            .filter(pk__in=status_changes)
+                            .order_by('pk')
+                            .values_list('pk', 'status')
+                        )
+                        for copy_pk, new_status in status_changes.items():
+                            if manual_status_error(current_statuses.get(copy_pk), new_status):
+                                raise _ImportRaced()
+
                     if to_create:
                         BookCopy.objects.bulk_create(to_create)
                         created_count = len(to_create)
@@ -1106,10 +1098,12 @@ class BookCopyImportView(APIView):
                         bulk_update_grouped_by_fields(BookCopy, to_update)
                         updated_count = len(to_update)
 
-            except IntegrityError:
+            except (IntegrityError, _ImportRaced):
                 # Someone else created one of these barcodes between our
-                # check in phase 2 and our INSERT. The transaction rolled
-                # back, so nothing was saved and a retry is safe.
+                # check in phase 2 and our INSERT, or changed the status of
+                # a copy this import changes (see the R3 re-check above).
+                # The transaction rolled back, so nothing was saved and a
+                # retry is safe.
                 return Response(
                     {
                         'detail': (

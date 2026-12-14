@@ -14,12 +14,11 @@ views.py — BorrowTransaction views
  11. BorrowTransactionStatisticsView   — GET  /api/borrow-transactions/statistics/
 """
 
-import csv
 import uuid
 
-from django.db import transaction
-from django.db.models import Count, Q
-from django.http import HttpResponse
+from django.db import IntegrityError, transaction
+from django.db.models import Case, Count, IntegerField, Q, Value, When
+from core.exports import ExportViewMixin
 from django.utils import timezone
 
 from rest_framework import generics, status
@@ -27,7 +26,6 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.filters import SearchFilter, OrderingFilter
-from rest_framework.generics import get_object_or_404
 from django_filters.rest_framework import DjangoFilterBackend
 
 from core.permissions import (
@@ -37,6 +35,7 @@ from core.permissions import (
     scope_queryset_to_library,
 )
 from apps.members.models import Status as MemberStatus
+from apps.libraries import policy
 from .models import BorrowTransaction
 from .serializers import (
     BorrowTransactionSerializer,
@@ -53,8 +52,8 @@ from apps.reservations.models import Reservation
 from apps.reservations.services import assign_or_release_book_copy
 from apps.inventory.services import sync_inventory_many, sync_inventory_pairs
 from apps.book_copies.services import set_copy_status
-from rest_framework.exceptions import NotFound                       # next to the other rest_framework imports
-from .corrections import COPY_RELEASE, CorrectionError, plan_correction   # next to `from .models import BorrowTransaction`
+from rest_framework.exceptions import APIException, NotFound                       # next to the other rest_framework imports
+from .corrections import COPY_RELEASE, CorrectionError, check_returned_at, plan_correction   # next to `from .models import BorrowTransaction`
 
 # ...and this constant, right after BORROW_TRANSACTION_LIBRARY_LOOKUP:
 # Most corrections one bulk-update request may carry. Lower than the
@@ -67,6 +66,62 @@ MAX_BULK_UPDATE_SIZE = 200
 # copy it references instead, since the copy is what actually belongs
 # to a library. Used everywhere below instead of repeating the string.
 BORROW_TRANSACTION_LIBRARY_LOOKUP = 'book_copy__library_id'
+
+
+# Name of the partial unique index "one open loan per copy"
+# (sql/one_open_loan_per_copy.sql, and documented in models.py Meta).
+OPEN_LOAN_CONSTRAINT = 'uq_one_open_loan_per_copy'
+
+OPEN_LOAN_CONFLICT_MESSAGE = (
+    'This copy already has an open loan. Return or correct that loan first '
+    '(the copy\'s own status may be out of date).'
+)
+
+
+class _OpenLoanConflict(Exception):
+    """
+    Raised inside an atomic block when saving a loan broke the "one open
+    loan per copy" index. Raising it (instead of returning a Response)
+    makes transaction.atomic() roll back EVERYTHING the request already
+    wrote, e.g. the other loans of a batch. The view catches it outside
+    the block and answers 409. `copy_id` / `loan_id` say which row hit it.
+    """
+
+    def __init__(self, copy_id=None, loan_id=None):
+        super().__init__(OPEN_LOAN_CONFLICT_MESSAGE)
+        self.copy_id = copy_id
+        self.loan_id = loan_id
+
+
+def _is_open_loan_conflict(exc):
+    """
+    True if this IntegrityError came from OUR index and not from some
+    other constraint (a foreign key, a NOT NULL...). Those other errors
+    are real bugs and must still surface as a 500, not be disguised as a
+    friendly 409.
+
+    Django wraps the psycopg2 error; the original is on __cause__, and
+    Postgres reports the violated constraint's name in diag.constraint_name.
+    """
+    diag = getattr(exc.__cause__, 'diag', None)
+    return getattr(diag, 'constraint_name', None) == OPEN_LOAN_CONSTRAINT
+
+
+def _save_loan(loan, **save_kwargs):
+    """
+    loan.save(), turning a violation of the one-open-loan index into
+    _OpenLoanConflict. Must be called inside transaction.atomic().
+
+    After an IntegrityError Postgres refuses every further statement in
+    the transaction until it is rolled back, so the only safe thing to do
+    is leave the atomic block right away, which raising does.
+    """
+    try:
+        loan.save(**save_kwargs)
+    except IntegrityError as exc:
+        if _is_open_loan_conflict(exc):
+            raise _OpenLoanConflict(copy_id=loan.book_copy_id, loan_id=loan.pk) from exc
+        raise
 
 
 class BorrowTransactionPagination(PageNumberPagination):
@@ -105,34 +160,33 @@ def _apply_copy_action(book_copy, action, touched):
 
 
 # Fallback cap on active (not yet returned) loans a member may hold at
-# once, used ONLY when a library hasn't configured its own value (see
-# _get_active_loan_limit below). Kept as a constant so it's easy to
-# find/tune, same reasoning as BULK_UPDATABLE_FIELDS in serializers.py.
-DEFAULT_MAX_ACTIVE_LOANS_PER_MEMBER = 5
-
-# The JSON key read from library.enabled_modules for a per-library
-# override. Using the existing enabled_modules JSONB column means this
-# is configurable per library WITHOUT a schema change — e.g.:
-#   UPDATE library SET enabled_modules = enabled_modules ||
-#       '{"max_active_loans": 10}' WHERE library_id = '...';
-LIBRARY_MAX_ACTIVE_LOANS_KEY = 'max_active_loans'
+# once, and the JSON key a library sets to override it. Both now live in
+# apps/libraries/policy.py with the other lending rules (loan period,
+# fine per day); these names are kept for code and tests that use them.
+DEFAULT_MAX_ACTIVE_LOANS_PER_MEMBER = policy.DEFAULT_MAX_ACTIVE_LOANS
+LIBRARY_MAX_ACTIVE_LOANS_KEY = policy.MAX_ACTIVE_LOANS_KEY
 
 
 def _get_active_loan_limit(library):
     """
-    A library's own active-loan cap, if it's set one, else the global
-    default. `library` may be None (e.g. if a member somehow has no
-    library set) — falls back to the default in that case too.
-
-    ASSUMPTION: this assumes the Member model has a `library` FK
-    (mirroring BookCopy's `library` FK in the book_copies app) — check
-    this against the actual members app once it exists.
+    A library's own active-loan cap, if it's set a valid one, else the
+    global default. `library` may be None — falls back to the default in
+    that case too. See apps/libraries/policy.py.
     """
-    if library is not None and isinstance(library.enabled_modules, dict):
-        configured_limit = library.enabled_modules.get(LIBRARY_MAX_ACTIVE_LOANS_KEY)
-        if isinstance(configured_limit, int) and configured_limit > 0:
-            return configured_limit
-    return DEFAULT_MAX_ACTIVE_LOANS_PER_MEMBER
+    return policy.max_active_loans(library)
+
+
+def _default_due_date(member, borrowed_at):
+    """
+    The due date for a loan that didn't send one: borrowed_at plus the
+    LIBRARY's loan period ("loan_period_days", 14 if not set).
+
+    Uses the member's library, which _lock_member_and_check_limit() has
+    already loaded, so it costs no query, not even in a batch. (The copy
+    and the member are checked to be in the same library before any loan
+    is created, so it is the same library as the copy's.)
+    """
+    return borrowed_at + timezone.timedelta(days=policy.loan_period_days(member.library))
 
 
 def _count_active_loans(member):
@@ -379,11 +433,32 @@ class BorrowTransactionActiveByCopyView(LibraryScopedQuerysetMixin, generics.Ret
         # BookCopyDetailView.get_object() in the book_copies app.
         queryset = self.filter_queryset(self.get_queryset()).filter(copy_lookup)
 
-        # get_object_or_404 raises Http404 (-> DRF 404 response) if no
-        # row matches — covers "copy doesn't exist", "copy isn't
-        # checked out", AND "copy belongs to another library" with one
-        # response, same as intended for every scoped 404 elsewhere.
-        obj = get_object_or_404(queryset)
+        # A copy can legitimately have TWO unreturned loans: an old LOST
+        # one and a new open one (the copy was found and lent again; the
+        # one-open-loan index deliberately allows that). The old code
+        # used get_object_or_404(queryset), which calls .get() and
+        # crashed with MultipleObjectsReturned (a 500) in that case.
+        # Now: the open (active/overdue) loan first, a lost one only if
+        # there is nothing else, newest first within each group. The
+        # index guarantees at most one open loan, so the choice is never
+        # ambiguous.
+        obj = (
+            queryset.annotate(
+                _lost_last=Case(
+                    When(status=BorrowTransaction.STATUS_LOST, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            )
+            .order_by('_lost_last', '-borrowed_at')
+            .first()
+        )
+
+        # Nothing matched -> 404. Covers "copy doesn't exist", "copy
+        # isn't checked out", AND "copy belongs to another library" with
+        # one response, same as intended for every scoped 404 elsewhere.
+        if obj is None:
+            raise NotFound('No open loan found for this copy.')
         self.check_object_permissions(self.request, obj)
         return obj
 
@@ -426,15 +501,33 @@ class BorrowTransactionUpdateView(LibraryScopedQuerysetMixin, generics.UpdateAPI
         changes = dict(serializer.validated_data)
         touched = set()   # (library, book) pairs whose inventory needs a sync
 
+        try:
+            self._apply_correction(serializer, changes, touched)
+        except _OpenLoanConflict:
+            # Re-opening this loan would give its copy a second open loan
+            # (e.g. a lost loan whose copy was found and lent again). The
+            # atomic block has already rolled back; nothing was written.
+            exception = APIException(OPEN_LOAN_CONFLICT_MESSAGE)
+            exception.status_code = status.HTTP_409_CONFLICT
+            raise exception
+
+    def _apply_correction(self, serializer, changes, touched):
+        """
+        Everything perform_update() does: locked read -> plan -> write, then
+        the inventory sync and the email. Split out only so perform_update()
+        can catch _OpenLoanConflict around it in one place.
+        """
         with transaction.atomic():
             # of=('self', 'book_copy') locks the loan row and its copy
             # row and nothing else; no_key=True is the weaker lock that
             # doesn't block unrelated inserts referencing these rows
             # (same reasoning as BorrowReturnView).
             try:
+                # 'book_copy__library': for the library's fine rate when
+                # the correction recalculates a fine (R7). Not locked (of=).
                 borrow_transaction = scope_queryset_to_library(
                     BorrowTransaction.objects
-                    .select_related('book_copy')
+                    .select_related('book_copy__library')
                     .select_for_update(of=('self', 'book_copy'), no_key=True),
                     self.request.user,
                     library_lookup=self.library_lookup,
@@ -455,7 +548,8 @@ class BorrowTransactionUpdateView(LibraryScopedQuerysetMixin, generics.UpdateAPI
                 for field_name, value in plan.fields.items():
                     setattr(borrow_transaction, field_name, value)
                 # update_fields => the UPDATE names only these columns.
-                borrow_transaction.save(update_fields=list(plan.fields))
+                # _save_loan: a broken one-open-loan rule -> _OpenLoanConflict.
+                _save_loan(borrow_transaction, update_fields=list(plan.fields))
             _apply_copy_action(borrow_transaction.book_copy, plan.copy_action, touched)
 
         # After the commit: inventory sync as its own short transaction.
@@ -537,7 +631,9 @@ class BorrowTransactionBulkUpdateView(APIView):
                 loans = list(
                     scope_queryset_to_library(
                         BorrowTransaction.objects
-                        .select_related('book_copy__book', 'member')
+                        # book_copy__library: each loan's fine rate (R7), no
+                        # extra query per item and, thanks to of=, no lock.
+                        .select_related('book_copy__book', 'book_copy__library', 'member')
                         .select_for_update(of=('self', 'book_copy'), no_key=True),
                         request.user,
                         library_lookup=BORROW_TRANSACTION_LIBRARY_LOOKUP,
@@ -586,7 +682,9 @@ class BorrowTransactionBulkUpdateView(APIView):
                         for field_name, value in plan.fields.items():
                             setattr(loan, field_name, value)
                         # update_fields => only these columns are written.
-                        loan.save(update_fields=list(plan.fields))
+                        # _save_loan: a broken one-open-loan rule raises
+                        # _OpenLoanConflict, which rolls back the WHOLE batch.
+                        _save_loan(loan, update_fields=list(plan.fields))
                     _apply_copy_action(loan.book_copy, plan.copy_action, touched)
 
                     after = {field: getattr(loan, field) for field in NOTIFIABLE_FIELDS}
@@ -595,6 +693,12 @@ class BorrowTransactionBulkUpdateView(APIView):
             return Response(
                 {'detail': exc.detail, 'id': str(exc.loan_id)},
                 status=exc.status_code,
+            )
+        except _OpenLoanConflict as exc:
+            # Same shape as a CorrectionError, so the client handles both alike.
+            return Response(
+                {'detail': OPEN_LOAN_CONFLICT_MESSAGE, 'id': str(exc.loan_id)},
+                status=status.HTTP_409_CONFLICT,
             )
 
         # The batch has committed. Sync each touched title once, in sorted
@@ -634,6 +738,28 @@ class BorrowCheckoutView(APIView):
 
         touched = set()   # (library, book) pairs whose inventory needs a sync
 
+        try:
+            result = self._checkout(request, data, book_copy, member, BookCopyModel, touched)
+        except _OpenLoanConflict:
+            # The copy already has an open loan although its status said it
+            # could be lent. The atomic block rolled back: no loan, no
+            # status change, no closed hold.
+            return Response({'detail': OPEN_LOAN_CONFLICT_MESSAGE}, status=status.HTTP_409_CONFLICT)
+        if isinstance(result, Response):
+            return result          # a refusal decided inside the transaction
+        borrow_transaction = result
+
+        sync_inventory_pairs(touched)
+
+        output_serializer = BorrowTransactionSerializer(borrow_transaction)
+        return Response(output_serializer.data, status=status.HTTP_201_CREATED)
+
+    def _checkout(self, request, data, book_copy, member, BookCopyModel, touched):
+        """
+        The transaction part of post(). Returns the new loan, or a Response
+        for a refusal. Raises _OpenLoanConflict if the database refuses a
+        second open loan on the copy (see post()).
+        """
         with transaction.atomic():
             # Lock the member and check their loan limit FIRST (see
             # _lock_member_and_check_limit for why it is locked).
@@ -671,13 +797,16 @@ class BorrowCheckoutView(APIView):
             if problems:
                 return Response({'detail': problems[book_copy.pk]}, status=status.HTTP_409_CONFLICT)
 
+            # No due date sent -> the library's own loan period (R7).
+            borrowed_at = data.get('borrowed_at') or timezone.now()
             borrow_transaction = BorrowTransaction(
                 book_copy=book_copy,
                 member=member,
-                borrowed_at=data.get('borrowed_at'),  # None -> model save() fills it in
-                due_date=data.get('due_date'),
+                borrowed_at=borrowed_at,
+                due_date=data.get('due_date') or _default_due_date(member, borrowed_at),
             )
-            borrow_transaction.save()
+            # The database has the last word on "one open loan per copy".
+            _save_loan(borrow_transaction)
 
             # sync=False: inventory is synced AFTER the commit (below), so
             # its row lock isn't held for the rest of this transaction.
@@ -688,10 +817,7 @@ class BorrowCheckoutView(APIView):
 
             notify_checkout([borrow_transaction.id])
 
-        sync_inventory_pairs(touched)
-
-        output_serializer = BorrowTransactionSerializer(borrow_transaction)
-        return Response(output_serializer.data, status=status.HTTP_201_CREATED)
+        return borrow_transaction
 
 
 class BorrowBatchCheckoutView(APIView):
@@ -728,6 +854,39 @@ class BorrowBatchCheckoutView(APIView):
         if member_error is not None:
             return member_error
 
+        try:
+            result = self._checkout_batch(request, data, member, book_copy_ids, BookCopyModel)
+        except _OpenLoanConflict as exc:
+            # One copy already had an open loan. Raising out of the atomic
+            # block rolled back the WHOLE batch (all-or-nothing, as for any
+            # other refused copy), so answer in the same shape as those.
+            copy_id = exc.copy_id
+            return Response(
+                {
+                    'detail': 'One or more copies cannot be checked out. No transactions were created.',
+                    'errors': [{'book_copy': str(copy_id), 'error': OPEN_LOAN_CONFLICT_MESSAGE}],
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+        if isinstance(result, Response):
+            return result          # a refusal decided inside the transaction
+        created_transactions, touched_pairs = result
+
+        # After the commit, sorted, one short transaction per title.
+        sync_inventory_pairs(touched_pairs)
+
+        notify_checkout([txn.id for txn in created_transactions])
+
+        output_serializer = BorrowTransactionSerializer(created_transactions, many=True)
+        return Response(output_serializer.data, status=status.HTTP_201_CREATED)
+
+    def _checkout_batch(self, request, data, member, book_copy_ids, BookCopyModel):
+        """
+        The transaction part of post(). Returns (created loans, touched
+        (library, book) pairs), or a Response for a refusal. Raises
+        _OpenLoanConflict if the database refuses a second open loan on
+        one of the copies (see post()).
+        """
         with transaction.atomic():
             # Lock the member and check their loan limit FIRST. The limit
             # counts existing loans PLUS everything in THIS batch (see
@@ -786,16 +945,22 @@ class BorrowBatchCheckoutView(APIView):
                     status=status.HTTP_409_CONFLICT,
                 )
 
+            # Same dates for every loan in the batch. No due date sent ->
+            # the library's own loan period (R7), worked out once.
+            borrowed_at = data.get('borrowed_at') or timezone.now()
+            due_date = data.get('due_date') or _default_due_date(member, borrowed_at)
+
             created_transactions = []
             for copy_id in book_copy_ids:
                 copy = locked_by_id[copy_id]
                 borrow_transaction = BorrowTransaction(
                     book_copy=copy,
                     member=member,
-                    borrowed_at=data.get('borrowed_at'),
-                    due_date=data.get('due_date'),
+                    borrowed_at=borrowed_at,
+                    due_date=due_date,
                 )
-                borrow_transaction.save()
+                # The database has the last word on "one open loan per copy".
+                _save_loan(borrow_transaction)
 
                 set_copy_status(copy, copy.STATUS_BORROWED, sync=False)
 
@@ -811,13 +976,7 @@ class BorrowBatchCheckoutView(APIView):
                 (copy.library_id, copy.book_id) for copy in locked_copies
             }
 
-        # After the commit, sorted, one short transaction per title.
-        sync_inventory_pairs(touched_pairs)
-
-        notify_checkout([txn.id for txn in created_transactions])
-
-        output_serializer = BorrowTransactionSerializer(created_transactions, many=True)
-        return Response(output_serializer.data, status=status.HTTP_201_CREATED)
+        return created_transactions, touched_pairs
 
 
 class BorrowReturnView(APIView):
@@ -886,9 +1045,12 @@ class BorrowReturnView(APIView):
             # from the scoped queryset, so .get() raises DoesNotExist ->
             # the same 404 as a genuinely unknown pk.
             try:
+                # 'book_copy__library': calculate_fine() needs the library's
+                # fine rate (R7). Joined in the same query; `of=` keeps the
+                # LOCK on the loan and copy rows only, never the library.
                 borrow_transaction = scope_queryset_to_library(
                     BorrowTransaction.objects
-                    .select_related('book_copy')
+                    .select_related('book_copy__library')
                     .select_for_update(of=('self', 'book_copy'), no_key=True),
                     request.user,
                     library_lookup=BORROW_TRANSACTION_LIBRARY_LOOKUP,
@@ -905,9 +1067,23 @@ class BorrowReturnView(APIView):
             if borrow_transaction.returned_at is not None:
                 return Response({'detail': 'This transaction has already been returned.'}, status=status.HTTP_400_BAD_REQUEST)
 
+            # STEP 3b — a returned_at sent by the client must make sense:
+            # not before the loan was borrowed, not in the future. The old
+            # code took any date, so a typo could produce a negative
+            # "days late" or a fine for years that haven't happened.
+            # Checked against the LOCKED row's borrowed_at (a correction
+            # could have changed it a moment ago). Same rules as the
+            # correction endpoints: check_returned_at() in corrections.py.
+            # Omitted -> "now", which needs no check.
+            sent_returned_at = data.get('returned_at')
+            if sent_returned_at is not None:
+                date_error = check_returned_at(sent_returned_at, borrow_transaction.borrowed_at)
+                if date_error:
+                    return Response({'detail': date_error}, status=status.HTTP_400_BAD_REQUEST)
+
             # STEP 4 — the writes. Safe: nobody else can touch this loan
             # or this copy until the atomic block ends.
-            borrow_transaction.returned_at = data.get('returned_at') or timezone.now()
+            borrow_transaction.returned_at = sent_returned_at or timezone.now()
             # Fine is computed off due_date vs returned_at, then locked in.
             borrow_transaction.fine_amount = borrow_transaction.calculate_fine()
             borrow_transaction.status = BorrowTransaction.STATUS_RETURNED
@@ -981,9 +1157,18 @@ class BorrowBatchReturnView(APIView):
             # outside the caller's library is simply absent from
             # `locked_transactions`, so it falls into the existing
             # "Not found" branch below with no extra code needed.
+            #
+            # CHANGED (R7): 'book_copy__library' is joined too, because
+            # calculate_fine() needs each loan's library fine rate; without
+            # it every loan would cost one more query. of=('self',
+            # 'book_copy') keeps the lock exactly where it was (loans and
+            # copies): a plain FOR UPDATE would now ALSO lock the library
+            # row and make every other request of that library wait.
             locked_transactions = list(
                 scope_queryset_to_library(
-                    BorrowTransaction.objects.select_for_update().select_related('book_copy'),
+                    BorrowTransaction.objects
+                    .select_for_update(of=('self', 'book_copy'))
+                    .select_related('book_copy__library'),
                     request.user,
                     library_lookup=BORROW_TRANSACTION_LIBRARY_LOOKUP,
                 )
@@ -1012,21 +1197,38 @@ class BorrowBatchReturnView(APIView):
                 )
 
             # Authoritative check, now that we hold the locks.
-            errors = []
+            #
+            # Two kinds of problem, kept apart because they mean different
+            # things to the client:
+            #   - conflicts (409): the loan doesn't exist (for you) or is
+            #     already returned. The request clashes with the current
+            #     state; re-scanning won't help.
+            #   - bad dates (400): the shared returned_at doesn't make sense
+            #     for this loan (before it was borrowed, or in the future).
+            #     The request itself is wrong; fix the date and resend.
+            # The date is checked per loan because each loan has its own
+            # borrowed_at. If both kinds occur, 409 wins: the conflict has
+            # to be dealt with whatever date is sent.
+            conflicts = []
+            date_errors = []
             for item in items:
                 borrow_transaction = transactions_by_id.get(item['id'])
                 if borrow_transaction is None:
-                    errors.append({'id': str(item['id']), 'error': 'Not found.'})
+                    conflicts.append({'id': str(item['id']), 'error': 'Not found.'})
                 elif borrow_transaction.returned_at is not None:
-                    errors.append({'id': str(item['id']), 'error': 'Already returned.'})
+                    conflicts.append({'id': str(item['id']), 'error': 'Already returned.'})
+                elif shared_returned_at is not None:
+                    date_error = check_returned_at(shared_returned_at, borrow_transaction.borrowed_at)
+                    if date_error:
+                        date_errors.append({'id': str(item['id']), 'error': date_error})
 
-            if errors:
+            if conflicts or date_errors:
                 return Response(
                     {
                         'detail': 'One or more transactions could not be returned. Nothing was changed.',
-                        'errors': errors,
+                        'errors': conflicts or date_errors,
                     },
-                    status=status.HTTP_409_CONFLICT,
+                    status=status.HTTP_409_CONFLICT if conflicts else status.HTTP_400_BAD_REQUEST,
                 )
 
             returned_transactions = []
@@ -1063,7 +1265,7 @@ class BorrowBatchReturnView(APIView):
         return Response(output_serializer.data, status=status.HTTP_200_OK)
 
 
-class BorrowTransactionExportView(LibraryScopedQuerysetMixin, generics.GenericAPIView):
+class BorrowTransactionExportView(ExportViewMixin, LibraryScopedQuerysetMixin, generics.GenericAPIView):
     """
     GET /api/borrow-transactions/export/?format=csv|json
 
@@ -1073,9 +1275,23 @@ class BorrowTransactionExportView(LibraryScopedQuerysetMixin, generics.GenericAP
     GenericAPIView (not ListAPIView/APIView) gives us filter_queryset()
     and get_serializer() without forcing the normal paginated JSON
     response shape, since this returns a file instead.
+
+    CHANGED (R5): the file is now built by core/exports.py (see its
+    docstring). Before:
+      - `?format=csv` gave a 404: DRF's own `format` handling ran first
+        (fixed by ExportViewMixin.perform_content_negotiation);
+      - the whole export was built in memory (`serializer.data` on every
+        loan) before the first byte was sent; now it is streamed;
+      - a member name like =HYPERLINK(...) became a live formula in Excel;
+        now such cells are neutralised;
+      - no BOM (accented names garbled in Excel) and no row cap.
     """
     permission_classes = [IsAdminOrLibrarian]
 
+    # select_related: the serializer reads member.name, book_copy.barcode
+    # and book_copy.book.title. Joined here, they come in the same query
+    # as the loans, so the export runs a fixed number of queries however
+    # many rows it has.
     queryset = BorrowTransaction.objects.select_related('member', 'book_copy', 'book_copy__book').all()
     serializer_class = BorrowTransactionSerializer
     library_lookup = BORROW_TRANSACTION_LIBRARY_LOOKUP
@@ -1089,57 +1305,18 @@ class BorrowTransactionExportView(LibraryScopedQuerysetMixin, generics.GenericAP
     ordering = ['-borrowed_at']
 
     # Explicit column set/order for the exported file, kept stable
-    # even if the serializer's fields change later.
+    # even if the serializer's fields change later. fine_waived added
+    # with the waiver feature, so a 0.00 fine can be told apart from a
+    # waived one.
     EXPORT_FIELDS = [
         'id', 'member', 'member_name', 'book_copy', 'barcode', 'book_title',
         'borrowed_at', 'due_date', 'returned_at', 'status', 'fine_amount',
-        'is_overdue', 'days_overdue', 'created_at',
+        'fine_waived', 'is_overdue', 'days_overdue', 'created_at',
     ]
+    EXPORT_FILENAME = 'borrow_transactions_export'
 
     def get(self, request, *args, **kwargs):
-        # Runs the queryset through every filter_backend above — same
-        # as ListAPIView does internally, just without pagination.
-        queryset = self.filter_queryset(self.get_queryset())
-
-        export_format = request.query_params.get('format', 'csv').lower()
-
-        if export_format == 'csv':
-            return self._export_csv(queryset)
-        elif export_format == 'json':
-            return self._export_json(queryset)
-
-        return Response(
-            {'detail': f"Unsupported format '{export_format}'. Use 'csv' or 'json'."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    def _export_csv(self, queryset):
-        serializer = self.get_serializer(queryset, many=True)
-
-        # Plain Django HttpResponse (not DRF's Response) since we're
-        # writing a raw file body, not a JSON API response.
-        response = HttpResponse(content_type='text/csv')
-        response['Content-Disposition'] = 'attachment; filename="borrow_transactions_export.csv"'
-
-        # HttpResponse is file-like, so csv.writer can write straight into it.
-        writer = csv.writer(response)
-        writer.writerow(self.EXPORT_FIELDS)
-        for row in serializer.data:
-            writer.writerow([row.get(field, '') for field in self.EXPORT_FIELDS])
-
-        return response
-
-    def _export_json(self, queryset):
-        serializer = self.get_serializer(queryset, many=True)
-
-        response = HttpResponse(content_type='application/json')
-        response['Content-Disposition'] = 'attachment; filename="borrow_transactions_export.json"'
-
-        # JSONRenderer (not json.dumps) correctly handles the UUID/
-        # datetime/Decimal types already present in serializer.data.
-        from rest_framework.renderers import JSONRenderer
-        response.write(JSONRenderer().render(serializer.data))
-        return response
+        return self.export(request)
 
 
 class BorrowTransactionStatisticsView(APIView):
@@ -1147,6 +1324,36 @@ class BorrowTransactionStatisticsView(APIView):
     """
     GET /api/borrow-transactions/statistics/
     Counts/breakdowns, not individual rows.
+
+    Response:
+        {
+          "total_transactions": 120,
+          "by_status": {"active": 30, "returned": 85, "overdue": 4, "lost": 1},
+          "currently_borrowed": 34,   # not returned, not lost
+          "currently_overdue": 6      # not returned, not lost, due_date < now
+        }
+
+    WHAT THE OLD VERSION DID WRONG
+    ------------------------------
+      - It loaded EVERY unreturned loan into Python just to count the
+        overdue ones (sum(1 for loan in ... if loan.is_overdue)), so the
+        request got slower and used more memory as the library grew. It
+        also ran 3-4 separate queries.
+      - currently_borrowed counted LOST loans. Everywhere else (the loan
+        limit, _count_active_loans) a lost loan stops counting the moment
+        it is logged lost, so the dashboard disagreed with the checkout
+        rules.
+
+    WHAT THIS VERSION DOES
+    ----------------------
+    ONE aggregate query. Count('id', filter=Q(...)) becomes
+    COUNT(id) FILTER (WHERE ...) in Postgres: every number is counted in
+    the same single pass over the library's loans, and only the numbers
+    come back, never the rows.
+
+    "Overdue" is decided from due_date vs now, NOT from status='overdue'.
+    The status is only flipped by the nightly job, so between a loan
+    falling due and the next run it would be missing from the count.
     """
 
     def get(self, request, *args, **kwargs):
@@ -1160,25 +1367,32 @@ class BorrowTransactionStatisticsView(APIView):
             library_lookup=BORROW_TRANSACTION_LIBRARY_LOOKUP,
         )
 
-        # GROUP BY status, then fill in any status with zero rows so
-        # the frontend doesn't have to guess "missing" vs "zero".
-        status_breakdown = queryset.values('status').annotate(count=Count('id'))
-        by_status = {row['status']: row['count'] for row in status_breakdown}
-        by_status = {
-            choice_value: by_status.get(choice_value, 0)
-            for choice_value, _label in BorrowTransaction.STATUS_CHOICES
+        # "Still out": not returned, and not written off as lost.
+        still_out = Q(returned_at__isnull=True) & ~Q(status=BorrowTransaction.STATUS_LOST)
+
+        # One COUNT per status, so a status with no loans still shows 0
+        # (the frontend doesn't have to guess "missing" vs "zero").
+        # The keys are prefixed so they can't clash with the other names.
+        per_status = {
+            f'status__{value}': Count('id', filter=Q(status=value))
+            for value, _label in BorrowTransaction.STATUS_CHOICES
         }
 
-        # Computed in Python (not the DB) since "overdue" depends on
-        # comparing due_date to *now*, per active row.
-        active_loans = queryset.filter(returned_at__isnull=True)
-        overdue_count = sum(1 for loan in active_loans if loan.is_overdue)
+        counts = queryset.aggregate(
+            total_transactions=Count('id'),
+            currently_borrowed=Count('id', filter=still_out),
+            currently_overdue=Count('id', filter=still_out & Q(due_date__lt=timezone.now())),
+            **per_status,
+        )
 
         data = {
-            'total_transactions': queryset.count(),
-            'by_status': by_status,
-            'currently_borrowed': active_loans.count(),
-            'currently_overdue': overdue_count,
+            'total_transactions': counts['total_transactions'],
+            'by_status': {
+                value: counts[f'status__{value}']
+                for value, _label in BorrowTransaction.STATUS_CHOICES
+            },
+            'currently_borrowed': counts['currently_borrowed'],
+            'currently_overdue': counts['currently_overdue'],
         }
 
         return Response(data)

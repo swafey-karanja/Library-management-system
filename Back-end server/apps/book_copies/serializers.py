@@ -123,6 +123,17 @@ class BookCopyCreateSpecSerializer(serializers.Serializer):
         help_text="If not provided, will be auto-set to current timestamp"
     )
 
+    def validate_status(self, value):
+        # A brand-new copy has no loan and no hold, so it can't start as
+        # 'checked_out' or 'reserved' (see initial_status_error in
+        # services.py). Imported here to avoid a services <-> serializers
+        # import cycle at module load.
+        from .services import initial_status_error
+        error = initial_status_error(value)
+        if error:
+            raise serializers.ValidationError(error)
+        return value
+
     def validate(self, attrs):
         # A barcode identifies ONE physical copy — it can't be reused
         # across several generated copies, so the two are mutually

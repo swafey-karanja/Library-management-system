@@ -323,34 +323,41 @@ def send_due_soon_reminders():
 @shared_task
 def send_overdue_reminders():
     """
-    Runs once daily (see CELERY_BEAT_SCHEDULE). Finds every active
-    loan that's currently overdue, recalculates and PERSISTS its
-    current fine_amount (previously this only happened at return —
-    see the fine-calculation review earlier in this project), groups
-    by member, and sends one "these books are overdue" email per
-    member.
+    Runs once daily (see CELERY_BEAT_SCHEDULE). First brings the fine
+    (and the 'active' -> 'overdue' status) of every overdue loan up to
+    date with refresh_overdue_fines(), THEN reads the overdue loans,
+    groups them by member, and sends one "these books are overdue"
+    email per member.
+
+    WHAT THE OLD VERSION DID WRONG
+    ------------------------------
+    It loaded the overdue loans, computed each fine in Python and wrote
+    them all back with bulk_update(). A loan returned, or a fine waived,
+    between that read and that write was overwritten with the stale
+    "still overdue" fine (e.g. a 0.50 final fine became 3.00). The
+    refresh now happens in ONE guarded UPDATE per chunk inside the
+    database (see apps/borrow_transactions/fines.py for why that is
+    safe), and this task only READS afterwards to build the emails.
     """
+    from apps.borrow_transactions.fines import refresh_overdue_fines
     from apps.borrow_transactions.models import BorrowTransaction
     from .models import NotificationLog
 
     now = timezone.now()
     today = now.date()
 
+    # Step 1: update fines and statuses in the database. Same `now` as
+    # the query below, so both steps agree on which loans are overdue.
+    refresh_overdue_fines(now)
+
+    # Step 2: read the loans to email AFTER the refresh, so the fine in
+    # each email is the one that was just stored.
     overdue_transactions = list(
         BorrowTransaction.objects.select_related("member", "book_copy", "book_copy__book")
         .filter(returned_at__isnull=True, due_date__lt=now)
     )
     if not overdue_transactions:
         return
-
-    # Recalculate and persist the live fine for every overdue loan
-    # while we're already scanning them — keeps fine_amount realistic
-    # in the API/admin for loans that are still out, not just at
-    # return time (this was previously stale at 0.00 until return —
-    # see the earlier fine-calculation confirmation).
-    for txn in overdue_transactions:
-        txn.fine_amount = txn.calculate_fine()
-    BorrowTransaction.objects.bulk_update(overdue_transactions, ["fine_amount"])
 
     already_sent = set(
         NotificationLog.objects.filter(

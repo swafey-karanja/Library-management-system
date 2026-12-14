@@ -47,3 +47,76 @@ Unless noted otherwise, every endpoint below requires `IsAdminOrLibrarian` (`cor
 - **Concurrency**: checkout, batch-checkout, and batch-return all use `select_for_update()` to lock the relevant `BookCopy`/`BorrowTransaction` rows before the authoritative availability check, so two simultaneous requests can't double-checkout the same copy or double-return the same loan. The active-loan-limit check is a plain count (not locked) — a deliberate best-effort tradeoff, called out in the code as lower stakes than double-lending a physical copy.
 - **Active-loan limit**: per-library override via `library.enabled_modules["max_active_loans"]` (JSONB, no schema change needed); falls back to `DEFAULT_MAX_ACTIVE_LOANS_PER_MEMBER` (5) if unset.
 - **Cross-app dependencies**: `book_copies` and `members` (via FK, and via `core.permissions` library-scoping through the copy), plus `notifications` (Celery email tasks). No signals are used — all side effects are explicit calls from the views.
+
+## One open loan per copy (database rule)
+
+A copy can have at most ONE open loan (not returned, status `active` or
+`overdue`). The partial unique index `uq_one_open_loan_per_copy` enforces
+this. Create it by hand with `sql/one_open_loan_per_copy.sql`, which first
+checks for existing duplicates. `lost` loans are left out on purpose: a lost
+copy can be found and lent again.
+
+If a request would break the rule, it gets a 409 and nothing is written:
+- checkout / batch-checkout: the copy's status said it could be lent, but it
+  still had an open loan (batch: the whole batch is refused, with the copy named
+  in `errors`);
+- update / bulk-update: re-opening a loan (e.g. a lost one) whose copy has
+  since been lent again (bulk: `id` names the loan, the whole batch is rolled back).
+
+`GET active/<identifier>/` returns the open loan when a copy has both an
+old lost loan and a new open one, and falls back to the lost loan only if
+there is nothing else (it used to crash with a 500 in that case).
+
+## returned_at rules (return, batch-return, update, bulk-update)
+
+A `returned_at` sent by the client must not be before the loan's `borrowed_at`
+and must not be more than 5 minutes (`FUTURE_TOLERANCE`) in the future. One
+function, `check_returned_at()` in `corrections.py`, holds these rules for all
+four endpoints. Leaving `returned_at` out means "now".
+- return: a bad date gets a 400 and nothing is written.
+- batch-return: a bad date gets a 400 that names each loan it is wrong for (the
+  date is shared, but each loan has its own `borrowed_at`), and nothing is
+  written. A missing or already-returned loan still gets a 409, which wins over
+  a date problem.
+
+## Statistics (`GET statistics/`)
+
+Returns `total_transactions`, `by_status` (every status, zeros included),
+`currently_borrowed` (not returned, not lost) and `currently_overdue` (not
+returned, not lost, `due_date` before now). It works out every number in one
+aggregate query (`COUNT(...) FILTER (WHERE ...)`), so the cost doesn't depend
+on how many loans are open. Overdue is decided from `due_date`, not from the
+nightly `status='overdue'` flag, so a loan counts as overdue as soon as it
+falls due.
+
+## Export (`GET export/?format=csv|json`)
+
+Built by `core/exports.py` (`ExportViewMixin`), which the book-copy export
+shares. It takes the same filters as the list endpoint.
+- **Streamed:** rows are read in chunks and sent as they are made, so memory use
+  stays flat however big the export is, and the number of queries is fixed.
+- **CSV:** starts with a UTF-8 BOM so Excel reads accented names correctly. A
+  cell that starts with `= + - @`, a tab or a carriage return gets a leading
+  `'`, so spreadsheets show it as text instead of running it as a formula.
+- **Row cap:** more than `MAX_EXPORT_ROWS` (50,000) rows gets a 400 asking you
+  to add a filter.
+- `?format=csv` used to give a 404, because DRF's own `format` handling ran
+  first. That is fixed.
+- The CSV now includes a `fine_waived` column.
+
+## Indexes
+
+Besides the indexes from the original schema, run these by hand:
+`sql/one_open_loan_per_copy.sql` (`uq_one_open_loan_per_copy`) and
+`sql/borrow_indexes.sql` (`idx_borrow_open_due`, which covers open loans by
+due date and serves the reminder emails and the nightly fine refresh). The SQL
+file records the measurements behind each index, and the indexes that were
+tested and deliberately left out.
+
+## Per-library loan period and fine rate
+
+The due date of a new loan (when none is sent) uses the library's
+`loan_period_days`, and every fine uses its `fine_per_day`: returns,
+corrections, un-waiving, and the nightly refresh (`fines.py`, which runs one
+pass per library). Defaults are 14 days and 0.50 per day. See
+`apps/libraries/libraries_README.md` for how to set them.

@@ -45,20 +45,35 @@ class BorrowTransactionSerializer(serializers.ModelSerializer):
             'returned_at',
             'status',
             'fine_amount',
+            'fine_waived',
             'is_overdue',
             'days_overdue',
             'created_at',
         ]
 
-        read_only_fields = ['id', 'fine_amount', 'created_at']
+        read_only_fields = ['id', 'fine_amount', 'fine_waived', 'created_at']
 
 
 class BorrowTransactionUpdateSerializer(serializers.ModelSerializer):
     """
     Librarian correction endpoint — e.g. fixing a wrong due_date, a
-    mis-set status, or waiving a fine. Unlike BorrowTransactionSerializer,
-    fine_amount IS writable here, since that's the whole point of this
-    serializer (manual correction, not the normal checkout/return flow).
+    mis-set status, or waiving a fine.
+
+    FINES CANNOT BE EDITED, ONLY WAIVED. `fine_amount` is read-only here:
+    the only way to change it is `fine_waived`.
+      - {"fine_waived": true}  -> the fine becomes 0.00 and stays 0.00
+      - {"fine_waived": false} -> the fine is recalculated from the loan's
+                                  dates (what it would be without a waiver)
+    Both admins and librarians may do either. To fix a wrongly calculated
+    fine, correct the loan's due_date / returned_at instead; the fine
+    follows from them.
+
+    `book_copy` and `member` are READ-ONLY too: they are shown in the
+    response, but any value sent for them is ignored. Moving a loan to a
+    different copy or member is a structural change, not a correction
+    (return it and check the other copy out), and with the old writable
+    version a librarian could move a loan onto ANOTHER library's copy or
+    member and leave the original copy checked out forever.
     """
 
     class Meta:
@@ -72,17 +87,16 @@ class BorrowTransactionUpdateSerializer(serializers.ModelSerializer):
             'returned_at',
             'status',
             'fine_amount',
+            'fine_waived',
             'created_at',
         ]
-        read_only_fields = ['id', 'created_at']
-        # A fine can be waived (0.00) but never negative.
-        extra_kwargs = {'fine_amount': {'min_value': Decimal('0.00')}}
+        read_only_fields = ['id', 'book_copy', 'member', 'fine_amount', 'created_at']
 
 
 # Fields a bulk-update request may touch. book_copy/member reassignment
 # is deliberately excluded — that's a structural change, not a
 # correction, so it stays single-item-only via BorrowTransactionUpdateView.
-BULK_UPDATABLE_FIELDS = ('status', 'due_date', 'returned_at', 'fine_amount')
+BULK_UPDATABLE_FIELDS = ('status', 'due_date', 'returned_at', 'fine_waived')
 
 
 class BorrowTransactionBulkUpdateItemSerializer(serializers.Serializer):
@@ -92,9 +106,9 @@ class BorrowTransactionBulkUpdateItemSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=BorrowTransaction.STATUS_CHOICES, required=False)
     due_date = serializers.DateTimeField(required=False)
     returned_at = serializers.DateTimeField(required=False, allow_null=True)
-    fine_amount = serializers.DecimalField(
-        max_digits=10, decimal_places=2, required=False, min_value=Decimal('0.00')
-    )
+    # Waive (true) or un-waive (false) the fine. The amount itself is not
+    # editable; see BorrowTransactionUpdateSerializer.
+    fine_waived = serializers.BooleanField(required=False)
 
 
 class BorrowCheckoutSerializer(serializers.Serializer):

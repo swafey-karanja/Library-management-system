@@ -110,5 +110,7 @@ urlpatterns = [
 # `enabled_modules` JSONB column, e.g.:
 #   UPDATE library SET enabled_modules = enabled_modules ||
 #       '{"max_active_loans": 10}' WHERE library_id = '...';
-# Libraries that haven't set one fall back to
-# DEFAULT_MAX_ACTIVE_LOANS_PER_MEMBER in views.py (currently 5).
+# Libraries that haven't set one fall back to the default in
+# apps/libraries/policy.py (currently 5). The same JSON also holds
+# "loan_period_days" (default 14) and "fine_per_day" (default 0.50);
+# see apps/libraries/libraries_README.md.

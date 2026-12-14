@@ -20,6 +20,17 @@ from datetime import datetime
 
 from apps.notifications.tasks import send_checkout_email, send_return_email, send_update_email
 
+
+# WHY robust=True ON EVERY on_commit() BELOW
+# ------------------------------------------
+# .delay() hands the task to the Celery broker (Redis). If the broker is
+# down, .delay() raises. These callbacks run AFTER the database commit,
+# so the loan/return/update has already been saved; without robust=True
+# that exception would still bubble up and the client would get a 500
+# for an action that actually succeeded (and might retry it). With
+# robust=True Django logs the error and carries on. The email is lost,
+# not retried: that is an accepted trade-off for now.
+
 # Fields worth emailing a member about when a librarian corrects a
 # transaction via BorrowTransactionUpdateView / BorrowTransactionBulkUpdateView.
 # Deliberately doesn't include every writable field - e.g. book_copy/member
@@ -36,14 +47,14 @@ def notify_checkout(transaction_ids):
     """
     ids = [str(pk) for pk in transaction_ids]
     if ids:
-        transaction.on_commit(lambda: send_checkout_email.delay(ids))
+        transaction.on_commit(lambda: send_checkout_email.delay(ids), robust=True)
 
 
 def notify_return(transaction_ids):
     """Same contract as notify_checkout - see its docstring."""
     ids = [str(pk) for pk in transaction_ids]
     if ids:
-        transaction.on_commit(lambda: send_return_email.delay(ids))
+        transaction.on_commit(lambda: send_return_email.delay(ids), robust=True)
 
 
 def notify_update(transaction_id, before, after):
@@ -86,5 +97,6 @@ def notify_update(transaction_id, before, after):
     }
 
     transaction.on_commit(
-        lambda: send_update_email.delay(str(transaction_id), serializable_changes)
+        lambda: send_update_email.delay(str(transaction_id), serializable_changes),
+        robust=True,
     )

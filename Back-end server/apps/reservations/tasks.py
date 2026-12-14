@@ -1,10 +1,12 @@
+import logging
+
 from celery import shared_task
-from django.db import transaction
 from django.utils import timezone
 
 from .models import Reservation
-from .services import assign_or_release_book_copy
-from .notifications import notify_reservation_expired
+from .services import close_reservation
+
+logger = logging.getLogger(__name__)
 
 
 @shared_task(name='reservations.expire_reservations')
@@ -24,31 +26,28 @@ def expire_reservations():
     """
     now = timezone.now()
 
-    expired_reservations = Reservation.objects.select_related('book_copy').filter(
-        status=Reservation.STATUS_RESERVED,
-        expires_at__lt=now,
+    # Only the ids: each reservation is then locked, re-checked and closed
+    # on its own by close_reservation() (see its docstring for the race
+    # this fixes: a pickup that lands between this list and the write).
+    expired_ids = list(
+        Reservation.objects.filter(status=Reservation.STATUS_RESERVED, expires_at__lt=now)
+        .order_by('pk')
+        .values_list('pk', flat=True)
     )
-
-    if not expired_reservations.exists():
+    if not expired_ids:
         return 'No reservations to expire.'
 
     expired_count = 0
-
-    for reservation in expired_reservations:
-        with transaction.atomic():
-            book_copy = reservation.book_copy
-
-            reservation.status = Reservation.STATUS_EXPIRED
-            reservation.save(update_fields=['status'])
-
-            # Defensive: only touch the copy if it's still actually
-            # sitting 'reserved' — a librarian could have manually
-            # changed it (e.g. marked lost/damaged) in the meantime.
-            if book_copy is not None and book_copy.status == book_copy.STATUS_RESERVED:
-                assign_or_release_book_copy(book_copy)
-
-            notify_reservation_expired(reservation.id)
-
-        expired_count += 1
+    for reservation_id in expired_ids:
+        try:
+            closed = close_reservation(
+                reservation_id, Reservation.STATUS_EXPIRED, expired_before=now
+            )
+        except Exception:
+            # One bad row must not stop the rest of the night's batch.
+            logger.exception('expire_reservations failed for reservation %s', reservation_id)
+            continue
+        if closed is not None:
+            expired_count += 1
 
     return f'Successfully expired {expired_count} reservation(s).'

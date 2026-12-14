@@ -266,3 +266,140 @@ def close_matching_reservation(member, book_copy):
     if reservation is not None:
         reservation.status = Reservation.STATUS_CHECKED_OUT
         reservation.save(update_fields=['status'])
+
+# Statuses a reservation can still be closed FROM. A reservation that is
+# already checked_out, cancelled or expired is finished: closing it again
+# must do nothing.
+_OPEN_STATUSES = (Reservation.STATUS_WAITING, Reservation.STATUS_RESERVED)
+
+# How many times close_reservation() re-reads the reservation if its copy
+# changed while we were locking it (see "THE ONE RETRY" below). Two is
+# plenty: the copy of a reservation changes at most once (waiting ->
+# reserved); a third attempt is only a safety margin.
+_CLOSE_ATTEMPTS = 3
+
+
+def close_reservation(reservation_id, new_status, expired_before=None):
+    """
+    Cancels or expires ONE reservation safely. Used by
+    ReservationCancelView (new_status='cancelled') and by the
+    expire_reservations task (new_status='expired', expired_before=now).
+
+    Returns the closed Reservation, or None if there was nothing to
+    close: it no longer exists, it is no longer open (e.g. the member
+    picked it up in the meantime), or, with expired_before, its hold
+    has not actually expired.
+
+    WHAT THE OLD CODE DID WRONG
+    ---------------------------
+    The cancel view and the expiry task read the reservation and its
+    copy WITHOUT locks, decided, then wrote. A pickup (checkout) that
+    committed in between was simply overwritten:
+      - the reservation went from 'checked_out' back to 'cancelled' /
+        'expired', and
+      - the copy, which was now out on loan, was put back on the shelf
+        or handed to the next waiting member.
+
+    WHAT THIS DOES: lock, then re-check, then write
+    -----------------------------------------------
+      1. Lock the reservation's COPY first, then the RESERVATION. That
+         is the same order every other flow uses (checkout pickup,
+         returns, fulfil_waiting): copy before reservation. Two flows
+         that lock the same rows in the same order can only wait for
+         each other, never deadlock.
+      2. Re-check the reservation's status on the LOCKED row. If a
+         pickup committed first, we now see 'checked_out' and stop.
+      3. Free the copy only if it is still 'reserved'. A librarian may
+         have marked it lost or damaged meanwhile; that must stick.
+         Freeing goes through assign_or_release_book_copy(), so the
+         next waiting member gets it if there is one.
+      4. Sync inventory AFTER the commit (sync_inventory_pairs), so the
+         title's inventory row is never locked together with these.
+
+    Both locks use of=('self',) and no_key=True: lock only these rows
+    (not the joined member/book rows) and use the weaker FOR NO KEY
+    UPDATE lock, which does not block inserts that merely point at them.
+
+    THE ONE RETRY
+    -------------
+    To lock the copy first we must know which copy it is before we lock
+    the reservation, so we peek at book_copy_id without a lock. In the
+    gap, fulfil_waiting() may assign a copy to a 'waiting' reservation.
+    If the locked reservation points at a different copy than we
+    locked, we let go of everything (nothing was written) and try again,
+    rather than lock the new copy AFTER the reservation, which would
+    invert the lock order.
+
+    Must NOT be called inside another transaction.atomic() block that
+    holds other locks: it opens its own short transaction.
+    """
+    from apps.book_copies.models import BookCopy
+    from apps.inventory.services import sync_inventory_pairs
+
+    for _ in range(_CLOSE_ATTEMPTS):
+        touched_pairs = set()
+        with transaction.atomic():
+            # Unlocked peek: only used to decide which copy to lock first.
+            copy_id = (
+                Reservation.objects.filter(pk=reservation_id)
+                .values_list('book_copy_id', flat=True)
+                .first()
+            )
+
+            book_copy = None
+            if copy_id is not None:
+                book_copy = (
+                    BookCopy.objects.select_for_update(of=('self',), no_key=True)
+                    .filter(pk=copy_id)
+                    .first()
+                )
+
+            reservation = (
+                Reservation.objects.select_for_update(of=('self',), no_key=True)
+                .filter(pk=reservation_id)
+                .first()
+            )
+            if reservation is None:
+                return None
+
+            if reservation.book_copy_id != copy_id:
+                # The copy changed after our peek: retry (see THE ONE RETRY).
+                # Leaving the atomic block normally just releases the locks;
+                # nothing has been written yet.
+                continue
+
+            # --- re-check on the locked row --------------------------------
+            if reservation.status not in _OPEN_STATUSES:
+                return None
+            if expired_before is not None and not (
+                reservation.status == Reservation.STATUS_RESERVED
+                and reservation.expires_at is not None
+                and reservation.expires_at < expired_before
+            ):
+                return None
+
+            # --- write -----------------------------------------------------
+            reservation.status = new_status
+            reservation.save(update_fields=['status'])
+
+            if book_copy is not None and book_copy.status == BookCopy.STATUS_RESERVED:
+                # sync=False: inventory is synced after the commit, below.
+                assign_or_release_book_copy(book_copy, sync=False)
+                touched_pairs.add((book_copy.library_id, book_copy.book_id))
+
+            # Imported here, not at the top, only to keep the module's
+            # existing import list unchanged.
+            from .notifications import notify_reservation_cancelled, notify_reservation_expired
+            if new_status == Reservation.STATUS_CANCELLED:
+                notify_reservation_cancelled(reservation.id)
+            elif new_status == Reservation.STATUS_EXPIRED:
+                notify_reservation_expired(reservation.id)
+
+        # After the commit: one short transaction per title.
+        sync_inventory_pairs(touched_pairs)
+        return reservation
+
+    # Only reached if the copy kept changing under us, which should not
+    # happen. Log it and report "nothing closed" rather than guess.
+    logger.warning('close_reservation gave up on %s: its copy kept changing', reservation_id)
+    return None

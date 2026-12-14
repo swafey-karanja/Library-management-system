@@ -265,6 +265,14 @@ class BookCopy(models.Model):
         # them (they already exist via your CREATE INDEX statements).
         # It's still useful to list them so anyone reading models.py can
         # see how the table is actually indexed in Postgres.
+        # A copy's library, book and barcode are PERMANENT. A book that
+        # moves to another library becomes a NEW copy there (new barcode
+        # with that library's code); the old copy is retired (status
+        # 'unavailable' or 'lost') and keeps its loan history. The API
+        # never changes these three columns (read-only in the update
+        # serializer, absent from bulk-update and from import updates),
+        # and the trigger in sql/book_copy_identity_lock.sql makes the
+        # database refuse it too, even from direct SQL.
         indexes = [
             models.Index(fields=['library']),          # idx_book_copies_library_id
             models.Index(fields=['book']),              # idx_book_copies_book_id

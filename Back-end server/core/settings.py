@@ -352,4 +352,14 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'apps.notifications.tasks.send_reservation_reminders',
         'schedule': crontab(hour=9, minute=0),
     },
+    # Safety net for the inventory counts. Checkouts, returns and
+    # reservations sync inventory AFTER their commit and only log a
+    # failure (so a committed action never becomes a 500). This nightly
+    # job recomputes every row from book_copies and repairs anything a
+    # failed sync, or a cascade delete in Postgres, left wrong. 03:00 so
+    # it runs while the libraries are quiet.
+    'reconcile-inventory-nightly': {
+        'task': 'inventory.reconcile_all_inventory',  # matches name= in apps/inventory/tasks.py
+        'schedule': crontab(hour=3, minute=0),
+    },
 }

@@ -27,11 +27,16 @@ THE RULES, IN SHORT
          (if you don't send one, "now" is used);
      - every other status (active / overdue / lost) has NO returned_at
          (re-opening a returned loan clears it for you).
-2. returned_at can't be before borrowed_at or in the future; due_date
+2. returned_at can't be before borrowed_at or in the future (see
+   check_returned_at(), shared with the return endpoints); due_date
    can't be before borrowed_at.
-3. When a loan is newly marked RETURNED and no fine_amount is sent, the
-   fine is calculated from due_date and returned_at, like a normal
-   return. If a fine_amount IS sent it is used as-is (a waiver).
+3. Fines. The amount can't be edited, only waived:
+     - fine_waived: true   -> fine_amount becomes 0.00 (and stays 0.00)
+     - fine_waived: false  -> fine_amount is recalculated from the loan's
+                              dates, as if it had never been waived
+     - a waived loan keeps a 0.00 fine whatever else changes
+     - a loan newly marked RETURNED gets its fine calculated from
+       due_date and returned_at, like a normal return.
 4. Copy changes follow this table. The guiding rule is: only change the
    copy if it is still in the state THIS loan put it in. A copy in any
    other state belongs to something else now (a hold, a shelf, a repair)
@@ -49,6 +54,7 @@ THE RULES, IN SHORT
 """
 
 from copy import copy as shallow_copy
+from decimal import Decimal
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -92,6 +98,32 @@ class CorrectionError(Exception):
         return exception
 
 
+def check_returned_at(returned_at, borrowed_at, now=None):
+    """
+    The two rules every returned_at must follow, wherever it comes from.
+    Returns an error message, or None if the date is fine.
+
+      - not before borrowed_at: a book can't come back before it went out
+        (and days_overdue would be meaningless);
+      - not more than FUTURE_TOLERANCE in the future: a date far ahead
+        would charge a fine for days that haven't happened yet. The small
+        tolerance forgives a scanner or browser clock that runs a little
+        fast.
+
+    Used by plan_correction() below AND by the plain return endpoints
+    (BorrowReturnView, BorrowBatchReturnView in views.py), so a return and
+    a correction can never disagree about what a valid date is. It only
+    compares values (no database access), so it is safe to call while
+    holding row locks.
+    """
+    now = now or timezone.now()
+    if returned_at < borrowed_at:
+        return 'returned_at cannot be before borrowed_at.'
+    if returned_at > now + FUTURE_TOLERANCE:
+        return 'returned_at cannot be in the future.'
+    return None
+
+
 @dataclass(frozen=True)
 class CorrectionPlan:
     # {column name: new value} — ONLY the columns that must be written.
@@ -113,6 +145,11 @@ def plan_correction(loan, book_copy, changes, now=None):
     """
     now = now or timezone.now()
     old_status = loan.status
+
+    if 'fine_amount' in changes:
+        raise CorrectionError(
+            'fine_amount cannot be edited. Send fine_waived (true to waive, false to un-waive).'
+        )
 
     # Keep only values that actually differ from what's stored. Sending
     # the current value again is a no-op, not a write.
@@ -141,28 +178,33 @@ def plan_correction(loan, book_copy, changes, now=None):
     if ('due_date' in fields or 'borrowed_at' in fields) and due_date < borrowed_at:
         raise CorrectionError('due_date cannot be before borrowed_at.')
     if 'returned_at' in fields and returned_at is not None:
-        if returned_at < borrowed_at:
-            raise CorrectionError('returned_at cannot be before borrowed_at.')
-        if returned_at > now + FUTURE_TOLERANCE:
-            raise CorrectionError('returned_at cannot be in the future.')
+        error = check_returned_at(returned_at, borrowed_at, now)
+        if error:
+            raise CorrectionError(error)
 
     # --- Rule 4: what happens to the copy -------------------------------
     copy_action = _copy_action(old_status, new_status, book_copy)
 
-    # --- Rule 3: fine when a loan is newly marked returned ---------------
-    if (
+    # --- Rule 3: fines ----------------------------------------------------
+    # Apply the new values to a throwaway copy of the loan so the model's
+    # own calculate_fine() does the arithmetic (it returns 0.00 while the
+    # copy is waived).
+    candidate = shallow_copy(loan)
+    for name, value in fields.items():
+        setattr(candidate, name, value)
+
+    newly_returned = (
         old_status != BorrowTransaction.STATUS_RETURNED
         and new_status == BorrowTransaction.STATUS_RETURNED
-        and 'fine_amount' not in changes
-    ):
-        # Apply the new values to a throwaway copy of the loan so the
-        # model's own calculate_fine() does the arithmetic.
-        candidate = shallow_copy(loan)
-        for name, value in fields.items():
-            setattr(candidate, name, value)
-        fine = candidate.calculate_fine()
-        if fine != loan.fine_amount:
-            fields['fine_amount'] = fine
+    )
+    if candidate.fine_waived:
+        fine = Decimal('0.00')                  # waived: always 0, whatever else changed
+    elif 'fine_waived' in fields or newly_returned:
+        fine = candidate.calculate_fine()       # just un-waived, or just returned
+    else:
+        fine = loan.fine_amount                 # nothing about the fine changed
+    if fine != loan.fine_amount:
+        fields['fine_amount'] = fine
 
     return CorrectionPlan(fields=fields, copy_action=copy_action)
 

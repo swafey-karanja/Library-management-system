@@ -2,7 +2,6 @@ from rest_framework import generics, filters, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
-from django.db import transaction
 from django.shortcuts import get_object_or_404
 
 from core.permissions import IsAdminOrLibrarian, LibraryScopedQuerysetMixin, scope_queryset_to_library
@@ -11,8 +10,7 @@ from .models import Reservation
 from .serializers import ReservationListSerializer, ReservationCreateSerializer
 from .filters import ReservationFilter
 from .pagination import ReservationPagination
-from .notifications import notify_reservation_created, notify_reservation_cancelled
-from .services import assign_or_release_book_copy
+from .services import close_reservation
 
 # Reservation has a DIRECT `library` FK (unlike BorrowTransaction, which
 # has to reach through book_copy__library_id) — scoping uses the field
@@ -61,34 +59,36 @@ class ReservationCancelView(APIView):
     exists — reusing the same assign_or_release_book_copy() function
     the return flow uses, instead of just dropping it back to plain
     'available' and waiting for an unrelated future return to notice.
+
+    All the locking and re-checking is done by close_reservation() in
+    services.py (see its docstring). The OLD version of this view read
+    the reservation without a lock and then wrote 'cancelled': a pickup
+    that committed in between was overwritten and the copy, by then out
+    on loan, was put back on the shelf.
     """
     permission_classes = [IsAdminOrLibrarian]
 
     def post(self, request, pk):
+        # Scoped lookup FIRST, without a lock: a reservation of another
+        # library gives the same 404 as one that doesn't exist. Nothing
+        # is decided from this read except "may this user touch it".
         reservation = get_object_or_404(
             scope_queryset_to_library(
-                Reservation.objects.select_related('book_copy'),
+                Reservation.objects.all(),
                 request.user,
                 library_lookup=RESERVATION_LIBRARY_LOOKUP,
             ),
             pk=pk,
         )
 
-        if reservation.status not in (Reservation.STATUS_WAITING, Reservation.STATUS_RESERVED):
+        closed = close_reservation(reservation.pk, Reservation.STATUS_CANCELLED)
+        if closed is None:
+            # Not open any more (picked up, cancelled or expired, perhaps a
+            # moment ago). Re-read so the message names the CURRENT status.
+            reservation.refresh_from_db(fields=['status'])
             return Response(
                 {'detail': f"Cannot cancel a reservation with status '{reservation.status}'."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-
-        with transaction.atomic():
-            book_copy = reservation.book_copy  # None if still 'waiting'
-
-            reservation.status = Reservation.STATUS_CANCELLED
-            reservation.save(update_fields=['status'])
-
-            if book_copy is not None:
-                assign_or_release_book_copy(book_copy)
-
-            notify_reservation_cancelled(reservation.id)
 
         return Response({'detail': 'Reservation cancelled successfully.'}, status=status.HTTP_200_OK)

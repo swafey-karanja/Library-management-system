@@ -101,3 +101,34 @@ Mounted under `/api/book-copies/`. **All endpoints require
   and `libraries` (for `Library`) — both referenced as lazy string FKs
   (`'books.Book'`, `'libraries.Library'`) to avoid circular imports.
 - `admin.py` has no models registered.
+
+## Copy status rules (R3)
+
+A copy's status has to agree with its loans and reservations, so staff can't
+set every status by hand:
+
+| By hand (update, bulk-update, create, CSV import) | Allowed? |
+|---|---|
+| between `available`, `damaged`, `lost`, `unavailable` | yes, in any direction |
+| to `checked_out` or `reserved` | no (409; 400 on create, row error on import) |
+| from `checked_out` or `reserved` | no (409) |
+| re-sending the current status | yes (nothing changes) |
+
+`checked_out` and `reserved` are set only by checkout, return and the
+reservation flows. To fix a wrong status on a copy that is out on loan,
+correct the loan with `PATCH /api/borrow-transactions/<id>/update/`. The
+copy follows automatically. Admins get no override.
+
+The rules live in `services.py` (`manual_status_error`, `initial_status_error`).
+The update and bulk-update views check them against a locked row. The import
+checks them per row, then checks again on the locked rows just before writing,
+and answers 409 ("retry") if a copy changed in between.
+
+## A copy's library, book and barcode are permanent
+
+Once a copy exists, its `library`, `book` and `barcode` never change. The API
+never changes them, and the database trigger in
+`sql/book_copy_identity_lock.sql` refuses the change even from direct SQL.
+To move a book to another library, register it there as a new copy (it gets
+a new barcode with that library's code), then set the old copy to
+`unavailable` or `lost`. The old copy keeps its loan history.

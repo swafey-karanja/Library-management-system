@@ -163,4 +163,15 @@ class LibrarySerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 'enabled_modules must be a JSON object (e.g. {"members": true}).'
             )
+
+        # The lending rules also live in this JSON (loan limit, loan
+        # period, fine per day: see apps/libraries/policy.py). The database
+        # can't check them, so this is where bad values are stopped, with
+        # one message per bad key, e.g.
+        #   {"enabled_modules": {"fine_per_day": "... at most 2 decimal places."}}
+        if value:
+            from .policy import validate_lending_settings
+            errors = validate_lending_settings(value)
+            if errors:
+                raise serializers.ValidationError(errors)
         return value

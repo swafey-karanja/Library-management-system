@@ -105,8 +105,8 @@ def make_member(library, status="active"):
     )
 
 
-def make_copy(library, book, status=BookCopy.STATUS_BORROWED):
-    return BookCopy.objects.create(library=library, book=book, barcode=_uid(), status=status)
+def make_copy(library, book, status=BookCopy.STATUS_BORROWED, barcode=None):
+    return BookCopy.objects.create(library=library, book=book, barcode=barcode or _uid(), status=status)
 
 
 def make_loan(copy, member, days_ago=3, loan_days=14):
@@ -475,16 +475,22 @@ class LoanCorrectionTests(TestCase):
         self.assertEqual(_updates_to(statements, "borrow_transactions"), [])
         self.assertEqual(_updates_to(statements, "book_copies"), [])
 
-    def test_fine_waiver_changes_only_the_fine(self):
+    def test_a_fine_amount_cannot_be_edited(self):
+        """fine_amount is read-only: sending it is ignored, never stored."""
         BorrowTransaction.objects.filter(pk=self.loan.pk).update(fine_amount=Decimal("2.50"))
-        self.assertEqual(self.update({"fine_amount": "0.00"}).status_code, 200)
+        response = self.update({"fine_amount": "9.99"})
+        self.assertEqual(response.status_code, 200)
         self.reload()
+        self.assertEqual(self.loan.fine_amount, Decimal("2.50"))
+
+    def test_waiving_changes_only_the_fine(self):
+        BorrowTransaction.objects.filter(pk=self.loan.pk).update(fine_amount=Decimal("2.50"))
+        self.assertEqual(self.update({"fine_waived": True}).status_code, 200)
+        self.reload()
+        self.assertTrue(self.loan.fine_waived)
         self.assertEqual(self.loan.fine_amount, Decimal("0.00"))
         self.assertEqual(self.loan.status, BorrowTransaction.STATUS_ACTIVE)
         self.assertEqual(self.copy.status, BookCopy.STATUS_BORROWED)
-
-    def test_negative_fine_is_rejected(self):
-        self.assertEqual(self.update({"fine_amount": "-1.00"}).status_code, 400)
 
     # -- status changes and the copy ----------------------------------------
 
@@ -1059,3 +1065,822 @@ class LoanLimitTests(TestCase):
                              {"member": str(self.member.pk), "book_copies": [str(copy.pk)]})
         self.assertEqual(response.status_code, 201, response.data)
         self.assertTrue([q for q in _sql(ctx) if 'FROM "members"' in q and "FOR NO KEY UPDATE" in q])
+
+# ---------------------------------------------------------------------------
+# H6 — fine waivers, and the nightly fine refresh
+# ---------------------------------------------------------------------------
+
+def _late_loan(library, book, member, days_late, status=None):
+    """An unreturned loan that is `days_late` whole days past due (plus a few hours)."""
+    loan = make_loan(make_copy(library, book), member, days_ago=14 + days_late, loan_days=14)
+    BorrowTransaction.objects.filter(pk=loan.pk).update(
+        due_date=timezone.now() - timedelta(days=days_late, hours=3)
+    )
+    if status:
+        BorrowTransaction.objects.filter(pk=loan.pk).update(status=status)
+    loan.refresh_from_db()
+    return loan
+
+
+class FineWaiverTests(TestCase):
+    """Waive / un-waive through the single and bulk update endpoints."""
+
+    def setUp(self):
+        self.library = make_library()
+        self.librarian = make_librarian(self.library)
+        self.admin = make_admin(self.library)
+        self.book = make_book()
+        self.member = make_member(self.library)
+
+    def update(self, loan, body, user=None):
+        return _call(BorrowTransactionUpdateView, "patch", user or self.librarian, body, pk=loan.pk)
+
+    def bulk(self, items, user=None):
+        return _call(BorrowTransactionBulkUpdateView, "patch", user or self.librarian, items)
+
+    def test_waive_sets_flag_and_zeroes_the_fine(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=4)
+        BorrowTransaction.objects.filter(pk=loan.pk).update(fine_amount=Decimal("2.00"))
+        self.assertEqual(self.update(loan, {"fine_waived": True}).status_code, 200)
+        loan.refresh_from_db()
+        self.assertEqual((loan.fine_waived, loan.fine_amount), (True, Decimal("0.00")))
+
+    def test_unwaive_recalculates_an_open_loan_from_today(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=4)
+        self.update(loan, {"fine_waived": True})
+        self.assertEqual(self.update(loan, {"fine_waived": False}).status_code, 200)
+        loan.refresh_from_db()
+        self.assertFalse(loan.fine_waived)
+        self.assertEqual(loan.fine_amount, Decimal("2.00"))      # 4 whole days x 0.50
+
+    def test_unwaive_restores_a_returned_loans_original_fine(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=6)
+        _call(BorrowReturnView, "post", self.librarian, {}, pk=loan.pk)
+        loan.refresh_from_db()
+        original = loan.fine_amount
+        self.assertEqual(original, Decimal("3.00"))
+        self.update(loan, {"fine_waived": True})
+        loan.refresh_from_db()
+        self.assertEqual(loan.fine_amount, Decimal("0.00"))
+        self.update(loan, {"fine_waived": False})
+        loan.refresh_from_db()
+        self.assertEqual(loan.fine_amount, original)
+
+    def test_admins_can_waive_and_unwaive_too(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=2)
+        self.assertEqual(self.update(loan, {"fine_waived": True}, user=self.admin).status_code, 200)
+        self.assertEqual(self.update(loan, {"fine_waived": False}, user=self.admin).status_code, 200)
+
+    def test_a_waived_loan_returns_with_no_fine(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=8)
+        self.update(loan, {"fine_waived": True})
+        self.assertEqual(_call(BorrowReturnView, "post", self.librarian, {}, pk=loan.pk).status_code, 200)
+        loan.refresh_from_db()
+        self.assertEqual(loan.fine_amount, Decimal("0.00"))
+        self.assertTrue(loan.fine_waived)
+
+    def test_waived_loan_marked_returned_by_correction_keeps_zero(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=8)
+        self.update(loan, {"fine_waived": True})
+        self.update(loan, {"status": "returned"})
+        loan.refresh_from_db()
+        self.assertEqual(loan.fine_amount, Decimal("0.00"))
+
+    def test_correcting_dates_on_a_waived_loan_keeps_zero(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=8)
+        self.update(loan, {"fine_waived": True})
+        self.update(loan, {"due_date": (timezone.now() - timedelta(days=30)).isoformat()})
+        loan.refresh_from_db()
+        self.assertEqual(loan.fine_amount, Decimal("0.00"))
+
+    def test_waive_and_return_in_one_request(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=8)
+        self.assertEqual(self.update(loan, {"fine_waived": True, "status": "returned"}).status_code, 200)
+        loan.refresh_from_db()
+        self.assertEqual((loan.status, loan.fine_amount, loan.fine_waived), ("returned", Decimal("0.00"), True))
+
+    def test_waiving_writes_only_the_fine_columns(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=3)
+        BorrowTransaction.objects.filter(pk=loan.pk).update(fine_amount=Decimal("1.50"))
+        with CaptureQueriesContext(connection) as ctx:
+            self.update(loan, {"fine_waived": True})
+        updates = _updates_to(_sql(ctx), "borrow_transactions")
+        self.assertEqual(len(updates), 1)
+        self.assertNotIn('"status"', updates[0])
+        self.assertNotIn('"due_date"', updates[0])
+
+    def test_bulk_waive_and_unwaive(self):
+        loans = [_late_loan(self.library, self.book, self.member, days_late=n) for n in (2, 4)]
+        response = self.bulk([{"id": str(l.pk), "fine_waived": True} for l in loans])
+        self.assertEqual(response.status_code, 200, response.data)
+        for loan in loans:
+            loan.refresh_from_db()
+            self.assertEqual((loan.fine_waived, loan.fine_amount), (True, Decimal("0.00")))
+        self.bulk([{"id": str(l.pk), "fine_waived": False} for l in loans])
+        for loan, expected in zip(loans, ("1.00", "2.00")):
+            loan.refresh_from_db()
+            self.assertEqual((loan.fine_waived, loan.fine_amount), (False, Decimal(expected)))
+
+    def test_bulk_cannot_set_an_amount(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=2)
+        response = self.bulk([{"id": str(loan.pk), "fine_amount": "9.00"}])
+        loan.refresh_from_db()
+        self.assertEqual(loan.fine_amount, Decimal("0.00"))
+
+    def test_another_librarys_loan_cannot_be_waived(self):
+        other_library = make_library()
+        other = _late_loan(other_library, self.book, make_member(other_library), days_late=3)
+        response = self.update(other, {"fine_waived": True})
+        self.assertEqual(response.status_code, 404)
+
+
+class NightlyFineRefreshTests(TestCase):
+    """refresh_overdue_fines(): the guarded UPDATE the nightly task runs."""
+
+    def setUp(self):
+        self.library = make_library()
+        self.book = make_book()
+        self.member = make_member(self.library)
+
+    def refresh(self):
+        from apps.borrow_transactions.fines import refresh_overdue_fines
+        return refresh_overdue_fines()
+
+    def test_matches_the_models_own_fine_arithmetic(self):
+        loans = [_late_loan(self.library, self.book, self.member, days_late=n) for n in (1, 2, 7, 40)]
+        self.assertEqual(self.refresh(), 4)
+        for loan in loans:
+            expected = BorrowTransaction.objects.get(pk=loan.pk).calculate_fine()
+            loan.refresh_from_db()
+            self.assertEqual(loan.fine_amount, expected)
+            self.assertEqual(loan.status, BorrowTransaction.STATUS_OVERDUE)
+
+    def test_loans_not_yet_due_are_untouched(self):
+        loan = make_loan(make_copy(self.library, self.book), self.member)   # due in ~11 days
+        self.assertEqual(self.refresh(), 0)
+        loan.refresh_from_db()
+        self.assertEqual((loan.status, loan.fine_amount), ("active", Decimal("0.00")))
+
+    def test_a_waived_fine_survives_the_nightly_run(self):
+        loan = _late_loan(self.library, self.book, self.member, days_late=5)
+        BorrowTransaction.objects.filter(pk=loan.pk).update(fine_waived=True)
+        self.refresh()
+        loan.refresh_from_db()
+        self.assertEqual(loan.fine_amount, Decimal("0.00"))
+        self.assertEqual(loan.status, BorrowTransaction.STATUS_ACTIVE)      # not touched at all
+
+    def test_returned_and_lost_loans_are_never_touched(self):
+        returned = _late_loan(self.library, self.book, self.member, days_late=5)
+        BorrowTransaction.objects.filter(pk=returned.pk).update(
+            returned_at=timezone.now(), status="returned", fine_amount=Decimal("1.00"))
+        lost = _late_loan(self.library, self.book, self.member, days_late=5, status="lost")
+        self.assertEqual(self.refresh(), 0)
+        returned.refresh_from_db(); lost.refresh_from_db()
+        self.assertEqual(returned.fine_amount, Decimal("1.00"))
+        self.assertEqual(lost.fine_amount, Decimal("0.00"))
+
+    def test_second_run_changes_nothing(self):
+        _late_loan(self.library, self.book, self.member, days_late=5)
+        self.assertEqual(self.refresh(), 1)
+        self.assertEqual(self.refresh(), 0)
+
+    def test_one_statement_per_chunk_and_it_repeats_the_guards(self):
+        for n in (2, 3):
+            _late_loan(self.library, self.book, self.member, days_late=n)
+        with CaptureQueriesContext(connection) as ctx:
+            self.refresh()
+        updates = _updates_to(_sql(ctx), "borrow_transactions")
+        self.assertEqual(len(updates), 1)
+        for guard in ('"returned_at" IS NULL', '"fine_waived"', '"due_date" <'):
+            self.assertIn(guard, updates[0])
+
+    def test_the_task_refreshes_fines_before_it_emails(self):
+        from unittest import mock
+        from apps.notifications import tasks
+        loan = _late_loan(self.library, self.book, self.member, days_late=6)
+        with mock.patch.object(tasks, "_send_email") as send:
+            tasks.send_overdue_reminders()
+        books = send.call_args.kwargs["context"]["books"]
+        self.assertEqual(books[0]["fine_amount"], Decimal("3.00"))
+        loan.refresh_from_db()
+        self.assertEqual((loan.fine_amount, loan.status), (Decimal("3.00"), "overdue"))
+
+
+# ---------------------------------------------------------------------------
+# H5 — a broker outage must not turn a committed action into an error
+# ---------------------------------------------------------------------------
+
+class BrokerOutageTests(TestCase):
+    """
+    .delay() raising after the commit is logged, not raised. (Django's test helper
+    logs to "django.test"; in production the same error goes to
+    "django.db.backends.base".)
+    """
+
+    def setUp(self):
+        self.library = make_library()
+        self.librarian = make_librarian(self.library)
+        self.member = make_member(self.library)
+        self.book = make_book()
+
+    def outage(self, task_path):
+        from unittest import mock
+        return mock.patch(task_path, side_effect=ConnectionRefusedError("broker is down"))
+
+    def test_checkout_survives_a_broker_outage(self):
+        copy = make_copy(self.library, self.book, status=BookCopy.STATUS_AVAILABLE)
+        with self.outage("apps.borrow_transactions.notifications.send_checkout_email.delay"), \
+             self.assertLogs("django.test", level="ERROR"), \
+             self.captureOnCommitCallbacks(execute=True):
+            response = _call(BorrowCheckoutView, "post", self.librarian,
+                             {"book_copy": str(copy.pk), "member": str(self.member.pk)})
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(BorrowTransaction.objects.filter(book_copy=copy).exists())
+
+    def test_return_survives_a_broker_outage(self):
+        loan = make_loan(make_copy(self.library, self.book), self.member)
+        with self.outage("apps.borrow_transactions.notifications.send_return_email.delay"), \
+             self.assertLogs("django.test", level="ERROR"), \
+             self.captureOnCommitCallbacks(execute=True):
+            response = _call(BorrowReturnView, "post", self.librarian, {}, pk=loan.pk)
+        self.assertEqual(response.status_code, 200)
+
+    def test_update_email_survives_a_broker_outage(self):
+        from apps.borrow_transactions.notifications import notify_update
+        with self.outage("apps.borrow_transactions.notifications.send_update_email.delay"), \
+             self.assertLogs("django.test", level="ERROR"), \
+             self.captureOnCommitCallbacks(execute=True):
+            notify_update(uuid.uuid4(), {"status": "active"}, {"status": "lost"})
+
+    def test_reservation_emails_survive_a_broker_outage(self):
+        from apps.reservations import notifications as rn
+        for fn, task in (
+            (rn.notify_reservation_created, "send_reservation_created_email"),
+            (rn.notify_reservation_cancelled, "send_reservation_cancelled_email"),
+            (rn.notify_reservation_ready, "send_reservation_ready_email"),
+            (rn.notify_reservation_expired, "send_reservation_expired_email"),
+        ):
+            with self.outage(f"apps.reservations.notifications.{task}.delay"), \
+                 self.assertLogs("django.test", level="ERROR"), \
+                 self.captureOnCommitCallbacks(execute=True):
+                fn(uuid.uuid4())
+
+# ---------------------------------------------------------------------------
+# R1 — one open loan per copy, enforced by the database
+# ---------------------------------------------------------------------------
+#
+# These tests need the partial unique index from sql/one_open_loan_per_copy.sql.
+# Your test settings point at the real database (KEEPDB), so run that SQL
+# first or the tests that expect an IntegrityError / 409 will fail.
+
+class OneOpenLoanPerCopyTests(TestCase):
+    """
+    The database refuses a second open (active/overdue, not returned) loan
+    on one copy, and every view that could hit that rule answers 409
+    instead of crashing with a 500.
+
+    The "copy says available while a loan is still open" setups below are
+    exactly the inconsistent states the index exists for: a manual copy
+    edit, a direct SQL fix, an import. The normal flows never get there,
+    because they refuse any copy that isn't 'available' or held.
+    """
+
+    def setUp(self):
+        self.library = make_library()
+        self.librarian = make_librarian(self.library)
+        self.book = make_book()
+        self.member = make_member(self.library)
+        self.other_member = make_member(self.library)
+        # A barcode that doesn't look like a UUID: the "scan to return"
+        # lookup reads a UUID-shaped identifier as a copy id, and the
+        # factory's default hex barcode would be taken for one.
+        self.copy = make_copy(self.library, self.book, barcode="TEST-" + _uid()[:8])   # checked_out
+        self.open_loan = make_loan(self.copy, self.member)
+
+    def _copy_says_available(self):
+        """The inconsistent state: an open loan, but the copy row says 'available'."""
+        BookCopy.objects.filter(pk=self.copy.pk).update(status=BookCopy.STATUS_AVAILABLE)
+
+    # -- the index itself ----------------------------------------------------
+
+    def test_database_refuses_a_second_open_loan_on_the_same_copy(self):
+        from django.db import IntegrityError, transaction
+        # transaction.atomic() here is a savepoint, so the failed INSERT
+        # does not poison the rest of the test.
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            make_loan(self.copy, self.other_member)
+
+    def test_returned_and_lost_loans_do_not_block_a_new_loan(self):
+        # A returned loan is history; a LOST loan is deliberately left out
+        # of the index, because a lost copy can be found and lent again.
+        BorrowTransaction.objects.filter(pk=self.open_loan.pk).update(status="lost")
+        make_loan(self.copy, self.other_member)          # no error
+        BorrowTransaction.objects.filter(book_copy=self.copy, status="active").update(
+            status="returned", returned_at=timezone.now())
+        make_loan(self.copy, self.member)                # no error
+
+    # -- checkout ------------------------------------------------------------
+
+    def test_checkout_answers_409_and_writes_nothing(self):
+        self._copy_says_available()
+        response = _call(BorrowCheckoutView, "post", self.librarian,
+                         {"book_copy": str(self.copy.pk), "member": str(self.other_member.pk)})
+        self.assertEqual(response.status_code, 409, getattr(response, "data", None))
+        self.assertEqual(BorrowTransaction.objects.filter(book_copy=self.copy).count(), 1)
+        self.copy.refresh_from_db()
+        self.assertEqual(self.copy.status, BookCopy.STATUS_AVAILABLE)     # rolled back
+
+    def test_batch_checkout_answers_409_names_the_copy_and_writes_nothing(self):
+        self._copy_says_available()
+        good_copy = make_copy(self.library, self.book, status=BookCopy.STATUS_AVAILABLE)
+        response = _call(BorrowBatchCheckoutView, "post", self.librarian, {
+            "member": str(self.other_member.pk),
+            "book_copies": [str(good_copy.pk), str(self.copy.pk)],
+        })
+        self.assertEqual(response.status_code, 409, getattr(response, "data", None))
+        self.assertEqual([e["book_copy"] for e in response.data["errors"]], [str(self.copy.pk)])
+        # All-or-nothing: the good copy was not lent either.
+        self.assertFalse(BorrowTransaction.objects.filter(book_copy=good_copy).exists())
+        good_copy.refresh_from_db()
+        self.assertEqual(good_copy.status, BookCopy.STATUS_AVAILABLE)
+
+    # -- corrections: re-opening a lost loan after the copy was lent again ----
+
+    def _lost_loan_whose_copy_was_lent_again(self):
+        """Loan A was lost; the copy turned up and is now out on loan B."""
+        BorrowTransaction.objects.filter(pk=self.open_loan.pk).update(status="lost")
+        lost = self.open_loan
+        make_loan(self.copy, self.other_member)          # loan B; the copy stays checked_out
+        return lost
+
+    def test_reopening_a_lost_loan_whose_copy_is_lent_again_is_a_409(self):
+        lost = self._lost_loan_whose_copy_was_lent_again()
+        response = _call(BorrowTransactionUpdateView, "patch", self.librarian,
+                         {"status": "active"}, pk=lost.pk)
+        self.assertEqual(response.status_code, 409, getattr(response, "data", None))
+        lost.refresh_from_db()
+        self.assertEqual(lost.status, "lost")
+
+    def test_bulk_reopening_it_is_a_409_naming_the_loan_and_nothing_changes(self):
+        lost = self._lost_loan_whose_copy_was_lent_again()
+        other_loan = make_loan(make_copy(self.library, self.book), self.member)
+        new_due = (timezone.now() + timedelta(days=30)).isoformat()
+        response = _call(BorrowTransactionBulkUpdateView, "patch", self.librarian, [
+            {"id": str(other_loan.pk), "due_date": new_due},
+            {"id": str(lost.pk), "status": "active"},
+        ])
+        self.assertEqual(response.status_code, 409, getattr(response, "data", None))
+        self.assertEqual(response.data["id"], str(lost.pk))
+        lost.refresh_from_db(); other_loan.refresh_from_db()
+        self.assertEqual(lost.status, "lost")
+        self.assertNotEqual(other_loan.due_date.isoformat(), new_due)     # rolled back too
+
+    # -- the "scan to return" lookup -------------------------------------------
+
+    def test_active_by_copy_returns_the_open_loan_not_the_lost_one(self):
+        from apps.borrow_transactions.views import BorrowTransactionActiveByCopyView
+        self._lost_loan_whose_copy_was_lent_again()
+        open_loan = BorrowTransaction.objects.get(book_copy=self.copy, status="active")
+        for identifier in (str(self.copy.pk), self.copy.barcode):
+            response = _call(BorrowTransactionActiveByCopyView, "get", self.librarian,
+                             identifier=identifier)
+            self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+            self.assertEqual(response.data["id"], str(open_loan.pk))
+
+    def test_active_by_copy_still_finds_a_lost_loan_when_it_is_the_only_one(self):
+        from apps.borrow_transactions.views import BorrowTransactionActiveByCopyView
+        BorrowTransaction.objects.filter(pk=self.open_loan.pk).update(status="lost")
+        response = _call(BorrowTransactionActiveByCopyView, "get", self.librarian,
+                         identifier=str(self.copy.pk))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id"], str(self.open_loan.pk))
+
+
+# ---------------------------------------------------------------------------
+# R2 — returned_at must make sense on the plain return endpoints
+# ---------------------------------------------------------------------------
+
+class ReturnedAtValidationTests(TestCase):
+    """
+    POST /<pk>/return/ and POST /batch-return/ used to accept ANY
+    returned_at: before the loan was borrowed, or years in the future
+    (a huge fine). They now apply the same two rules as the correction
+    endpoints (corrections.check_returned_at).
+    """
+
+    def setUp(self):
+        self.library = make_library()
+        self.librarian = make_librarian(self.library)
+        self.book = make_book()
+        self.member = make_member(self.library)
+        self.copy = make_copy(self.library, self.book)
+        self.loan = make_loan(self.copy, self.member, days_ago=3)
+
+    def return_loan(self, returned_at=None, loan=None):
+        body = {} if returned_at is None else {"returned_at": returned_at.isoformat()}
+        return _call(BorrowReturnView, "post", self.librarian, body, pk=(loan or self.loan).pk)
+
+    def batch_return(self, loans, returned_at=None):
+        from apps.borrow_transactions.views import BorrowBatchReturnView
+        body = {"transactions": [{"id": str(l.pk)} for l in loans]}
+        if returned_at is not None:
+            body["returned_at"] = returned_at.isoformat()
+        return _call(BorrowBatchReturnView, "post", self.librarian, body)
+
+    def assert_still_out(self, *loans):
+        for loan in loans:
+            loan.refresh_from_db()
+            self.assertIsNone(loan.returned_at)
+            self.assertEqual(loan.status, "active")
+        self.copy.refresh_from_db()
+        self.assertEqual(self.copy.status, BookCopy.STATUS_BORROWED)
+
+    # -- single return ---------------------------------------------------------
+
+    def test_before_borrowed_at_is_refused(self):
+        response = self.return_loan(self.loan.borrowed_at - timedelta(minutes=1))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("before borrowed_at", str(response.data["detail"]))
+        self.assert_still_out(self.loan)
+
+    def test_in_the_future_is_refused(self):
+        response = self.return_loan(timezone.now() + timedelta(days=365))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("future", str(response.data["detail"]))
+        self.assert_still_out(self.loan)
+
+    def test_just_inside_the_clock_tolerance_is_accepted(self):
+        from apps.borrow_transactions.corrections import FUTURE_TOLERANCE
+        response = self.return_loan(timezone.now() + FUTURE_TOLERANCE - timedelta(seconds=30))
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_just_past_the_clock_tolerance_is_refused(self):
+        from apps.borrow_transactions.corrections import FUTURE_TOLERANCE
+        response = self.return_loan(timezone.now() + FUTURE_TOLERANCE + timedelta(minutes=1))
+        self.assertEqual(response.status_code, 400)
+
+    def test_exactly_at_borrowed_at_is_accepted(self):
+        response = self.return_loan(self.loan.borrowed_at)
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_omitted_means_now(self):
+        before = timezone.now()
+        self.assertEqual(self.return_loan().status_code, 200)
+        self.loan.refresh_from_db()
+        self.assertGreaterEqual(self.loan.returned_at, before)
+
+    # -- batch return ----------------------------------------------------------
+
+    def test_batch_names_each_loan_the_date_is_wrong_for_and_changes_nothing(self):
+        # One shared returned_at; it is before the SECOND loan's borrowed_at only.
+        newer = make_loan(make_copy(self.library, self.book), self.member, days_ago=1)
+        returned_at = timezone.now() - timedelta(days=2)
+        response = self.batch_return([self.loan, newer], returned_at)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual([e["id"] for e in response.data["errors"]], [str(newer.pk)])
+        self.assert_still_out(self.loan, newer)
+
+    def test_batch_in_the_future_is_refused(self):
+        response = self.batch_return([self.loan], timezone.now() + timedelta(days=30))
+        self.assertEqual(response.status_code, 400)
+        self.assert_still_out(self.loan)
+
+    def test_batch_with_a_valid_date_works(self):
+        response = self.batch_return([self.loan], timezone.now() - timedelta(days=1))
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_batch_already_returned_still_wins_as_a_409(self):
+        # A loan that is already returned is a conflict with the current
+        # state (409); that takes priority over a date problem (400).
+        returned = make_loan(make_copy(self.library, self.book), self.member)
+        BorrowTransaction.objects.filter(pk=returned.pk).update(
+            returned_at=timezone.now(), status="returned")
+        response = self.batch_return([self.loan, returned], timezone.now() + timedelta(days=30))
+        self.assertEqual(response.status_code, 409)
+
+
+# ---------------------------------------------------------------------------
+# R4 — the statistics endpoint: right numbers, one query
+# ---------------------------------------------------------------------------
+
+class StatisticsTests(TestCase):
+    """GET /api/borrow-transactions/statistics/"""
+
+    def setUp(self):
+        self.library = make_library()
+        self.librarian = make_librarian(self.library)
+        self.book = make_book()
+        self.member = make_member(self.library)
+
+    def stats(self):
+        response = _call(BorrowTransactionStatisticsView, "get", self.librarian)
+        self.assertEqual(response.status_code, 200)
+        return response.data
+
+    def loan(self, status="active", days_late=None, returned=False):
+        """A loan in the given state. days_late=None -> not due yet."""
+        copy = make_copy(self.library, self.book)
+        if days_late is None:
+            loan = make_loan(copy, self.member)                       # due in ~11 days
+        else:
+            loan = make_loan(copy, self.member, days_ago=14 + days_late)
+        fields = {"status": status}
+        if returned:
+            fields["returned_at"] = timezone.now()
+        BorrowTransaction.objects.filter(pk=loan.pk).update(**fields)
+        return loan
+
+    def test_numbers_for_every_kind_of_loan(self):
+        self.loan("active")                                  # out, not due yet
+        self.loan("overdue", days_late=3)                    # out, flagged overdue by the nightly job
+        self.loan("active", days_late=1)                     # out, late, nightly job hasn't run yet
+        self.loan("lost", days_late=10)                      # lost: not "borrowed", not "overdue"
+        self.loan("returned", days_late=5, returned=True)    # returned late: history only
+
+        data = self.stats()
+        self.assertEqual(data["total_transactions"], 5)
+        self.assertEqual(data["by_status"], {"active": 2, "returned": 1, "overdue": 1, "lost": 1})
+        # Lost loans stop counting as borrowed (same rule as the loan limit).
+        self.assertEqual(data["currently_borrowed"], 3)
+        # Overdue is decided from due_date vs now, not from the nightly flag,
+        # so the late 'active' loan counts too; the lost one does not.
+        self.assertEqual(data["currently_overdue"], 2)
+
+    def test_empty_library_gives_zeros_for_every_status(self):
+        data = self.stats()
+        self.assertEqual(data["total_transactions"], 0)
+        self.assertEqual(data["by_status"], {"active": 0, "returned": 0, "overdue": 0, "lost": 0})
+        self.assertEqual((data["currently_borrowed"], data["currently_overdue"]), (0, 0))
+
+    def test_one_query_however_many_loans(self):
+        def queries_for(n):
+            for i in range(n):
+                self.loan("active", days_late=i % 3 or None)
+            with CaptureQueriesContext(connection) as ctx:
+                self.stats()
+            return [q for q in _sql(ctx) if "borrow_transactions" in q]
+
+        self.assertEqual(len(queries_for(2)), 1)
+        self.assertEqual(len(queries_for(20)), 1)
+
+
+# ---------------------------------------------------------------------------
+# R5 — the export streams, is safe to open in Excel, and has a row cap
+# ---------------------------------------------------------------------------
+
+class ExportTests(TestCase):
+    """GET /api/borrow-transactions/export/?format=csv|json"""
+
+    def setUp(self):
+        self.library = make_library()
+        self.librarian = make_librarian(self.library)
+        self.book = make_book()
+        self.member = make_member(self.library)
+
+    def export(self, **params):
+        from apps.borrow_transactions.views import BorrowTransactionExportView
+        request = APIRequestFactory().get("/unused/", params)
+        force_authenticate(request, user=self.librarian)
+        return BorrowTransactionExportView.as_view()(request)
+
+    @staticmethod
+    def body(response):
+        """The whole body of a streamed response, as text."""
+        return b"".join(
+            part if isinstance(part, bytes) else part.encode() for part in response.streaming_content
+        ).decode("utf-8")
+
+    def csv_rows(self, response):
+        import csv as csv_module
+        import io
+        text = self.body(response)
+        self.assertTrue(text.startswith("﻿"), "CSV must start with a UTF-8 BOM for Excel")
+        return list(csv_module.reader(io.StringIO(text[1:])))
+
+    def test_csv_downloads_with_a_header_and_one_row_per_loan(self):
+        loans = [make_loan(make_copy(self.library, self.book), self.member) for _ in range(3)]
+        response = self.export(format="csv")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.streaming)
+        rows = self.csv_rows(response)
+        self.assertEqual(rows[0][0], "id")
+        self.assertEqual(sorted(r[0] for r in rows[1:]), sorted(str(l.pk) for l in loans))
+
+    def test_cells_that_look_like_formulas_are_neutralised(self):
+        Member.objects.filter(pk=self.member.pk).update(name='=HYPERLINK("http://evil","x")')
+        make_loan(make_copy(self.library, self.book), self.member)
+        rows = self.csv_rows(self.export(format="csv"))
+        name = rows[1][rows[0].index("member_name")]
+        self.assertEqual(name, "'" + '=HYPERLINK("http://evil","x")')
+
+    def test_json_streams_a_valid_array(self):
+        import json
+        make_loan(make_copy(self.library, self.book), self.member)
+        make_loan(make_copy(self.library, self.book), self.member)
+        response = self.export(format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.streaming)
+        data = json.loads(self.body(response))
+        self.assertEqual(len(data), 2)
+        self.assertIn("fine_waived", data[0])
+
+    def test_unknown_format_is_a_400_not_a_404(self):
+        self.assertEqual(self.export(format="xlsx").status_code, 400)
+
+    def test_number_of_queries_does_not_grow_with_rows(self):
+        def queries_for(n):
+            for _ in range(n):
+                make_loan(make_copy(self.library, self.book), self.member)
+            with CaptureQueriesContext(connection) as ctx:
+                self.body(self.export(format="csv"))
+            return len(ctx.captured_queries)
+
+        self.assertEqual(queries_for(2), queries_for(10))
+
+    def test_too_many_rows_is_refused_before_anything_is_sent(self):
+        from unittest import mock
+        from core import exports
+        for _ in range(3):
+            make_loan(make_copy(self.library, self.book), self.member)
+        with mock.patch.object(exports, "MAX_EXPORT_ROWS", 2):
+            response = self.export(format="csv")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("filter", str(response.data["detail"]).lower())
+
+    def test_only_the_callers_library_is_exported(self):
+        other = make_library()
+        make_loan(make_copy(other, self.book), make_member(other))
+        mine = make_loan(make_copy(self.library, self.book), self.member)
+        rows = self.csv_rows(self.export(format="csv"))
+        self.assertEqual([r[0] for r in rows[1:]], [str(mine.pk)])
+
+
+# ---------------------------------------------------------------------------
+# R7 — loan period and fine rate per library
+# ---------------------------------------------------------------------------
+#
+# Each library may set, in its enabled_modules JSON:
+#     "loan_period_days": 7        (whole days, 1..365)
+#     "fine_per_day": "1.00"       (money, 0..1000, at most 2 decimals; a
+#                                    JSON number like 1 or 0.75 also works)
+# A missing or invalid value falls back to the old constants (14 days,
+# 0.50 a day). See apps/libraries/policy.py.
+
+def make_library_with(**settings):
+    library = make_library()
+    library.enabled_modules = settings
+    library.save(update_fields=["enabled_modules"])
+    return library
+
+
+class LoanPolicyReadingTests(TestCase):
+    """apps.libraries.policy: reading the settings, with safe fallbacks."""
+
+    def test_defaults_when_nothing_is_set(self):
+        from apps.libraries import policy
+        for modules in ({}, None, {"loan_period_days": None}):
+            library = Library(enabled_modules=modules)
+            self.assertEqual(policy.loan_period_days(library), 14)
+            self.assertEqual(policy.fine_per_day(library), Decimal("0.50"))
+        self.assertEqual(policy.loan_period_days(None), 14)
+
+    def test_reads_valid_values(self):
+        from apps.libraries import policy
+        library = Library(enabled_modules={"loan_period_days": 7, "fine_per_day": "1.25"})
+        self.assertEqual(policy.loan_period_days(library), 7)
+        self.assertEqual(policy.fine_per_day(library), Decimal("1.25"))
+        self.assertEqual(policy.fine_per_day(Library(enabled_modules={"fine_per_day": 2})), Decimal("2.00"))
+
+    def test_invalid_values_fall_back_instead_of_crashing(self):
+        # e.g. set by hand in SQL, bypassing the API's validation.
+        from apps.libraries import policy
+        for bad in (0, -3, "seven", True, 9999, 2.5):
+            self.assertEqual(policy.loan_period_days(Library(enabled_modules={"loan_period_days": bad})), 14)
+        for bad in (-1, "abc", True, "0.123", "NaN", 5000):
+            self.assertEqual(policy.fine_per_day(Library(enabled_modules={"fine_per_day": bad})), Decimal("0.50"))
+
+
+class LoanPolicyValidationTests(TestCase):
+    """The libraries API refuses bad values, so they never get stored."""
+
+    def errors_for(self, modules):
+        from apps.libraries.serializers import LibrarySerializer
+        serializer = LibrarySerializer(data={"enabled_modules": modules}, partial=True)
+        serializer.is_valid()
+        return serializer.errors.get("enabled_modules")
+
+    def test_good_values_pass(self):
+        self.assertIsNone(self.errors_for({"loan_period_days": 21, "fine_per_day": "0.75", "max_active_loans": 8}))
+        self.assertIsNone(self.errors_for({"fine_per_day": 1}))
+        self.assertIsNone(self.errors_for({"members": True}))       # other keys untouched
+
+    def test_bad_values_are_refused_with_the_key_named(self):
+        for modules, key in [
+            ({"loan_period_days": 0}, "loan_period_days"),
+            ({"loan_period_days": "14"}, "loan_period_days"),
+            ({"loan_period_days": True}, "loan_period_days"),
+            ({"fine_per_day": -1}, "fine_per_day"),
+            ({"fine_per_day": "0.123"}, "fine_per_day"),
+            ({"fine_per_day": "abc"}, "fine_per_day"),
+            ({"max_active_loans": 0}, "max_active_loans"),
+        ]:
+            with self.subTest(modules=modules):
+                errors = self.errors_for(modules)
+                self.assertIsNotNone(errors)
+                self.assertIn(key, str(errors))
+
+
+class PerLibraryLoanRulesTests(TestCase):
+    """Two libraries with different rules, through every path that uses them."""
+
+    def setUp(self):
+        self.strict = make_library_with(loan_period_days=7, fine_per_day="1.00")
+        self.default = make_library_with()
+        self.book = make_book()
+
+    def librarian_member_copy(self, library, copy_status=BookCopy.STATUS_AVAILABLE):
+        return make_librarian(library), make_member(library), make_copy(library, self.book, status=copy_status)
+
+    def late_loan(self, library, days_late):
+        """An unreturned loan `days_late` whole days past due (plus a few hours)."""
+        return _late_loan(library, self.book, make_member(library), days_late)
+
+    def test_checkout_uses_the_librarys_loan_period(self):
+        for library, days in ((self.strict, 7), (self.default, 14)):
+            librarian, member, copy = self.librarian_member_copy(library)
+            response = _call(BorrowCheckoutView, "post", librarian,
+                             {"book_copy": str(copy.pk), "member": str(member.pk)})
+            self.assertEqual(response.status_code, 201, response.data)
+            loan = BorrowTransaction.objects.get(pk=response.data["id"])
+            self.assertEqual(loan.due_date - loan.borrowed_at, timedelta(days=days))
+
+    def test_batch_checkout_uses_the_librarys_loan_period(self):
+        librarian, member, copy = self.librarian_member_copy(self.strict)
+        second = make_copy(self.strict, self.book, status=BookCopy.STATUS_AVAILABLE)
+        response = _call(BorrowBatchCheckoutView, "post", librarian,
+                         {"member": str(member.pk), "book_copies": [str(copy.pk), str(second.pk)]})
+        self.assertEqual(response.status_code, 201, response.data)
+        for loan in BorrowTransaction.objects.filter(member=member):
+            self.assertEqual(loan.due_date - loan.borrowed_at, timedelta(days=7))
+
+    def test_an_explicit_due_date_still_wins(self):
+        librarian, member, copy = self.librarian_member_copy(self.strict)
+        due = timezone.now() + timedelta(days=30)
+        response = _call(BorrowCheckoutView, "post", librarian,
+                         {"book_copy": str(copy.pk), "member": str(member.pk), "due_date": due.isoformat()})
+        self.assertEqual(response.status_code, 201, response.data)
+        loan = BorrowTransaction.objects.get(pk=response.data["id"])
+        self.assertAlmostEqual(loan.due_date.timestamp(), due.timestamp(), delta=1)
+
+    def test_return_charges_the_librarys_rate(self):
+        for library, expected in ((self.strict, Decimal("3.00")), (self.default, Decimal("1.50"))):
+            loan = self.late_loan(library, days_late=3)
+            response = _call(BorrowReturnView, "post", make_librarian(library), {}, pk=loan.pk)
+            self.assertEqual(response.status_code, 200, response.data)
+            loan.refresh_from_db()
+            self.assertEqual(loan.fine_amount, expected)
+
+    def test_batch_return_charges_the_librarys_rate(self):
+        from apps.borrow_transactions.views import BorrowBatchReturnView
+        member = make_member(self.strict)
+        loans = [_late_loan(self.strict, self.book, member, days_late=2) for _ in range(2)]
+        response = _call(BorrowBatchReturnView, "post", make_librarian(self.strict),
+                         {"transactions": [{"id": str(l.pk)} for l in loans]})
+        self.assertEqual(response.status_code, 200, response.data)
+        for loan in loans:
+            loan.refresh_from_db()
+            self.assertEqual(loan.fine_amount, Decimal("2.00"))
+
+    def test_unwaiving_recalculates_with_the_librarys_rate(self):
+        loan = self.late_loan(self.strict, days_late=4)
+        librarian = make_librarian(self.strict)
+        _call(BorrowTransactionUpdateView, "patch", librarian, {"fine_waived": True}, pk=loan.pk)
+        _call(BorrowTransactionUpdateView, "patch", librarian, {"fine_waived": False}, pk=loan.pk)
+        loan.refresh_from_db()
+        self.assertEqual(loan.fine_amount, Decimal("4.00"))
+
+    def test_nightly_refresh_uses_each_librarys_rate_and_matches_calculate_fine(self):
+        from apps.borrow_transactions.fines import refresh_overdue_fines
+        strict_loan = self.late_loan(self.strict, days_late=4)
+        default_loan = self.late_loan(self.default, days_late=4)
+        self.assertEqual(refresh_overdue_fines(), 2)
+        for loan, expected in ((strict_loan, Decimal("4.00")), (default_loan, Decimal("2.00"))):
+            loan.refresh_from_db()
+            self.assertEqual(loan.fine_amount, expected)
+            # The SQL arithmetic and the Python arithmetic must agree.
+            self.assertEqual(BorrowTransaction.objects.get(pk=loan.pk).calculate_fine(), expected)
+        self.assertEqual(refresh_overdue_fines(), 0)       # second run: nothing to change
+
+    def test_batch_return_queries_do_not_grow_with_the_batch(self):
+        from apps.borrow_transactions.views import BorrowBatchReturnView
+
+        def queries_for(n):
+            member = make_member(self.strict)
+            loans = [_late_loan(self.strict, self.book, member, days_late=1) for _ in range(n)]
+            with CaptureQueriesContext(connection) as ctx:
+                _call(BorrowBatchReturnView, "post", make_librarian(self.strict),
+                      {"transactions": [{"id": str(l.pk)} for l in loans]})
+            return sum(1 for q in _sql(ctx) if 'FROM "library"' in q)
+
+        # Reading the library's fine rate must not cost one query per loan.
+        self.assertEqual(queries_for(2), queries_for(5))

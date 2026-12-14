@@ -43,3 +43,30 @@ All three views require `IsAdminUser` permission (from `core.permissions`) — t
 
 - **Depended on by**: other apps' models that scope data per-tenant via a `library_id` FK (e.g. `User`) — this app is effectively the root of the system's multi-tenancy model.
 - **Depends on**: `core.permissions.IsAdminUser` (all endpoints are admin-only) and `core.search.filter_by_tokens` (powers the `?name=` search).
+
+## Lending rules per library (`enabled_modules`)
+
+A library can set its own lending rules inside `enabled_modules`, next to its
+module switches. Any key left out uses the system default.
+
+| Key | Meaning | Allowed | Default |
+|---|---|---|---|
+| `max_active_loans` | loans a member may have out at once | whole number 1–1000 | 5 |
+| `loan_period_days` | default loan length | whole number 1–365 | 14 |
+| `fine_per_day` | fine per whole day late | amount 0–1000, max 2 decimals (`"0.75"` or `0.75`) | 0.50 |
+
+Example: `PATCH /api/libraries/<id>/` with
+`{"enabled_modules": {"members": true, "loan_period_days": 21, "fine_per_day": "0.75"}}`.
+Bad values get a 400 that names the key. If a bad value reaches the database
+some other way (for example, direct SQL), it is ignored and the default is
+used, so returns and the nightly fine job never fail because of it.
+
+A new rate or loan period applies from then on:
+- `loan_period_days` sets the due date of new loans only. Existing loans keep
+  their due dates.
+- `fine_per_day` is used at the next return, correction or un-waive, and by the
+  nightly fine refresh for loans that are still out. Fines on loans that were
+  already returned are not recalculated.
+
+Code: `apps/libraries/policy.py`. The values are checked in
+`LibrarySerializer.validate_enabled_modules`.
