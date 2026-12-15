@@ -8,10 +8,12 @@ See books/filters.py for a fuller explanation of how django-filter and
 import re
 
 import django_filters
-from django.db.models import F, Value
+from django.db.models import Exists, F, OuterRef, Q, Value
 from django.db.models.functions import Replace
 
-from .models import Member
+from django.utils import timezone
+
+from .models import Member, MemberActivationToken, Status
 
 
 def tokenize(value):
@@ -107,6 +109,11 @@ class MemberFilter(django_filters.FilterSet):
     ?name=jane&email=doe -> name matches "jane" AND email matches
     "doe". Omit any of these to not filter on that field.
 
+    needs_resend=true lists the members who need a new activation email:
+    inactive, and without a link that still works (it expired, it was
+    used before they were deactivated, or none was ever sent).
+    needs_resend=false lists everyone else.
+
     created_at supports a date range via
     ?created_at_after=&created_at_before= (both optional, either can be
     used alone).
@@ -154,6 +161,20 @@ class MemberFilter(django_filters.FilterSet):
     phone_number = django_filters.CharFilter(method="filter_phone_number")
 
     # --- created_at range -------------------------------------------------------
+    needs_resend = django_filters.BooleanFilter(method="filter_needs_resend")
+
+    def filter_needs_resend(self, queryset, name, value):
+        # "A working link exists": an unused token that hasn't expired,
+        # the same test as MemberActivationToken.is_valid().
+        # Exists(...) with OuterRef("pk") is a correlated subquery: for
+        # each member row, Postgres checks whether at least one such
+        # token exists for THAT member. One query, no per-member lookups.
+        working_link = MemberActivationToken.objects.filter(
+            member=OuterRef("pk"), is_used=False, expires_at__gt=timezone.now()
+        )
+        needs = Q(status=Status.INACTIVE) & ~Exists(working_link)
+        return queryset.filter(needs) if value else queryset.exclude(needs)
+
     created_at_after = django_filters.DateFilter(field_name="created_at", lookup_expr="gte")
     created_at_before = django_filters.DateFilter(field_name="created_at", lookup_expr="lte")
 

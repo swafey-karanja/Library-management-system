@@ -242,7 +242,7 @@ class MemberActivationToken(models.Model):
 
     # After this timestamp the token can no longer be used, even if it's
     # otherwise valid. Set 24 hours in the future at creation time — see
-    # _send_member_activation() in views.py.
+    # _build_activation() in views.py.
     expires_at = models.DateTimeField()
 
     # Flips to True the moment the token is successfully used, so the same

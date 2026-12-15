@@ -59,10 +59,10 @@ logger = logging.getLogger(__name__)
 @shared_task(bind=True, max_retries=3, default_retry_delay=60)
 def send_member_welcome_email_task(self, member_id, confirmation_url):
     """
-    Queued by _send_member_activation() in views.py, immediately after a
-    MemberActivationToken row is created — for both a single member
-    creation (MemberCreateView) and each row of a CSV import
-    (MemberImportView).
+    Queued from views.py once the member's MemberActivationToken row is
+    saved: by MemberCreateView and ResendMemberActivationView (through
+    _queue_task), and once per imported member by MemberImportView
+    (through _queue_emails_after_commit).
 
     Args:
         member_id:          Member's UUID, as a string (see the module

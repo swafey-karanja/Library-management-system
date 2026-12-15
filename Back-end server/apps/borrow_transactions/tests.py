@@ -99,9 +99,13 @@ def make_book():
 
 
 def make_member(library, status="active"):
+    # Each member gets its own random phone number: the database refuses
+    # two members with the same phone in one library
+    # (sql/member_contact_unique.sql), and many tests create several.
     return Member.objects.create(
         library=library, membership_no=_uid(), name="Test Member",
-        email=f"{_uid()}@test.example", phone_number="0700000000", status=status,
+        email=f"{_uid()}@test.example",
+        phone_number=f"07{uuid.uuid4().int % 10**8:08d}", status=status,
     )
 
 
