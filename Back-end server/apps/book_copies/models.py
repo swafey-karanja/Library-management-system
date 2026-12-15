@@ -282,6 +282,17 @@ class BookCopy(models.Model):
                 fields=['library', 'book', 'status'],
                 name='idx_book_copies_lookup',
             ),
+            # For the list's newest-first order (created_at DESC, id DESC),
+            # librarians and admins. Created by
+            # sql/book_copies_list_indexes.sql.
+            models.Index(
+                fields=['library', 'created_at', 'id'],
+                name='idx_book_copies_lib_created',
+            ),
+            models.Index(
+                fields=['created_at', 'id'],
+                name='idx_book_copies_created',
+            ),
         ]
 
         verbose_name = 'Book Copy'

@@ -38,14 +38,20 @@ Mounted under `/api/book-copies/`. **All endpoints require
 `IsAdminOrLibrarian`** (`core.permissions`) — no per-endpoint variation.
 
 - `GET /` — list copies. Query params: `search=` (space-separated terms,
-  ANDed, matched against barcode/book title/library name/shelf location),
+  ANDed, matched against barcode/book title/shelf location; not the library
+  name: use `library=<uuid>` to pick a library),
   `status=`, `condition=`, `library=<uuid>`, `book_name=` (partial title
   match), `ordering=acquired_at|-acquired_at|created_at|-created_at`,
   `page=`/`page_size=` (default 20, max 100). Librarians only see their own
-  library's copies; admins see all.
+  library's copies; admins see all. Every sort ends with the copy's id as a
+  tiebreaker (`core/ordering.py`), so copies with the same date never
+  repeat or go missing between pages. Default order: newest first, served
+  by the indexes in `sql/book_copies_list_indexes.sql`.
 - `GET /<identifier>/` — retrieve one copy by **either** UUID or barcode
-  (same endpoint, disambiguated by trying to parse a UUID). 404 if the copy
-  belongs to another library and the requester isn't an admin.
+  (same endpoint). A UUID-shaped value is tried as an id first, then as a
+  barcode, so a custom barcode that looks like a UUID can still be
+  scanned. 404 if the copy belongs to another library and the requester
+  isn't an admin.
 - `POST /add/` — create one copy (single JSON object body) or many (array
   body). Each item may set `library`, `book`, optional `barcode` (only
   allowed when `quantity` is 1 — rejected otherwise), optional `quantity`
@@ -74,7 +80,10 @@ Mounted under `/api/book-copies/`. **All endpoints require
   optional: `status`, `condition`, `shelf_location`, `acquired_at` (a blank
   cell means "leave unchanged" on update, not "clear it"). Upserts by
   barcode: an existing barcode updates that row (scoped, so a non-admin
-  can't touch another library's copy even on a barcode match); no match
+  can't touch another library's copy even on a barcode match). For an
+  existing barcode, the row's `library` and `book` must match the copy's;
+  if they don't, that row is reported as an error and the copy is left
+  unchanged (a copy's library and book are permanent); no match
   creates a new one (the row's `library` column must equal the requester's
   own library id if non-admin). Best-effort — each row is saved in its own
   transaction, so valid rows persist even if others fail; response reports

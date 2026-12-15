@@ -129,6 +129,104 @@ def sync_inventory_for_copy(book_copy):
     return sync_inventory(book_copy.library_id, book_copy.book_id)
 
 
+# How many (library, book) pairs one batched recount handles at a time.
+# Each chunk is its own short transaction, so a huge import never holds
+# thousands of inventory-row locks at once.
+BATCH_SYNC_CHUNK_SIZE = 200
+
+
+def sync_inventory_batch(pairs):
+    """
+    Recounts the inventory rows of MANY (library, book) pairs in a few
+    queries, instead of ~8 queries per pair like sync_inventory_pairs().
+    Same rules as sync_inventory_pairs(): call it AFTER your transaction
+    has committed, and it logs a failure instead of raising (the data is
+    already saved; the nightly reconcile job repairs the counts).
+
+    Per chunk of up to BATCH_SYNC_CHUNK_SIZE pairs, inside one short
+    transaction:
+      1. Lock the existing inventory rows, sorted by (library, book).
+         The fixed order means two batches can never deadlock, and the
+         lock makes a concurrent recount of the same row wait.
+      2. Count the copies of every pair in ONE grouped query. This runs
+         AFTER the locks are held, so it sees every change committed
+         before them (same reasoning as sync_inventory()).
+      3. Write every row with ONE "upsert" (INSERT ... ON CONFLICT
+         (library_id, book_id) DO UPDATE): rows that exist are
+         overwritten, missing ones are created. That relies on the
+         uq_inventory_library_book unique constraint.
+
+    The numbers are RECOMPUTED from book_copies, never adjusted by a
+    delta, so this is as self-healing as sync_inventory(). A pair with
+    no copies gets a row of zeros, like sync_inventory() gives it.
+    """
+    from apps.book_copies.models import BookCopy
+    from django.utils import timezone
+
+    ordered = sorted(set(pairs), key=lambda pair: (str(pair[0]), str(pair[1])))
+    for start in range(0, len(ordered), BATCH_SYNC_CHUNK_SIZE):
+        chunk = ordered[start:start + BATCH_SYNC_CHUNK_SIZE]
+        try:
+            _sync_inventory_chunk(chunk, BookCopy, timezone.now())
+        except Exception:
+            logger.exception("batched inventory sync failed for %d pairs", len(chunk))
+
+
+def _sync_inventory_chunk(chunk, BookCopy, now):
+    """One chunk of sync_inventory_batch(): lock, count, upsert."""
+    in_chunk = Q()
+    for library_id, book_id in chunk:
+        in_chunk |= Q(library_id=library_id, book_id=book_id)
+
+    with transaction.atomic():
+        # 1. Lock existing rows in a fixed order.
+        list(
+            Inventory.objects.select_for_update()
+            .filter(in_chunk)
+            .order_by("library_id", "book_id")
+            .values_list("pk", flat=True)
+        )
+
+        # 2. One grouped count for the whole chunk.
+        counts = {
+            (row["library_id"], row["book_id"]): row
+            for row in (
+                BookCopy.objects.filter(in_chunk)
+                .values("library_id", "book_id")
+                .annotate(
+                    total=Count("id"),
+                    available=Count("id", filter=Q(status=BookCopy.STATUS_AVAILABLE)),
+                    borrowed=Count("id", filter=Q(status=BookCopy.STATUS_BORROWED)),
+                    reserved=Count("id", filter=Q(status=BookCopy.STATUS_RESERVED)),
+                )
+                .order_by()
+            )
+        }
+
+        # 3. One upsert for the whole chunk.
+        rows = []
+        for library_id, book_id in chunk:
+            row = counts.get((library_id, book_id), {})
+            rows.append(Inventory(
+                library_id=library_id,
+                book_id=book_id,
+                total_copies=row.get("total", 0),
+                available_copies=row.get("available", 0),
+                borrowed_copies=row.get("borrowed", 0),
+                reserved_copies=row.get("reserved", 0),
+                updated_at=now,
+            ))
+        Inventory.objects.bulk_create(
+            rows,
+            update_conflicts=True,
+            unique_fields=["library", "book"],
+            update_fields=[
+                "total_copies", "available_copies", "borrowed_copies",
+                "reserved_copies", "updated_at",
+            ],
+        )
+
+
 def sync_inventory_many(pairs):
     """
     Call once, after a BATCH of book_copies writes, with the set of

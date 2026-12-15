@@ -44,7 +44,9 @@ from rest_framework.views import APIView
 from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
-from rest_framework.filters import SearchFilter, OrderingFilter
+from rest_framework.filters import SearchFilter
+from core.ordering import StableOrderingFilter  # issue 5: id tiebreaker, see core/ordering.py
+from collections import defaultdict
 from rest_framework.generics import get_object_or_404
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.parsers import MultiPartParser
@@ -69,7 +71,24 @@ from .serializers import (
 from .filters import BookCopyFilter
 from core.exports import ExportViewMixin
 from .services import initial_status_error, manual_status_error
-from apps.inventory.services import sync_inventory_for_copy, sync_inventory_many
+# sync_inventory_pairs, NOT sync_inventory_many / sync_inventory_for_copy:
+# every view here syncs AFTER its own transaction has committed. At that
+# point the copies are saved for good, so a failed sync must not turn the
+# request into a 500 (the client would think nothing was saved and retry,
+# creating the copies twice). sync_inventory_pairs logs the failure
+# instead, and the nightly reconcile job repairs the counts.
+# sync_inventory_batch does the same for MANY books in a few queries (one
+# batched recount instead of ~8 queries per book); the views that touch
+# many books at once (create, bulk update, import) use it.
+from apps.inventory.services import sync_inventory_batch, sync_inventory_pairs
+
+# What ?search= matches against (list AND export, so both stay the same).
+# Each word must appear somewhere in at least one of these ("contains",
+# case-insensitive). The library NAME was removed on purpose: a librarian
+# only ever sees their own library's copies, so it matched all of them or
+# none, and an admin picks a library with ?library=<id> (indexed) instead.
+# It also cost a JOIN to the library table on every search.
+COPY_SEARCH_FIELDS = ['barcode', 'book__title', 'shelf_location']
 
 # The only columns a bulk-update request may touch.
 BULK_UPDATABLE_FIELDS = ('status', 'condition', 'shelf_location', 'acquired_at')
@@ -86,7 +105,6 @@ class BookCopyPagination(PageNumberPagination):
 
 
 class BookCopyListView(LibraryScopedQuerysetMixin, generics.ListAPIView):
-    permission_classes = [IsAdminOrLibrarian]
     """
     GET /api/book-copies/
 
@@ -105,6 +123,8 @@ class BookCopyListView(LibraryScopedQuerysetMixin, generics.ListAPIView):
     own library's copies; admins see every library's.
     """
 
+    permission_classes = [IsAdminOrLibrarian]
+
     # select_related avoids N+1 queries when the serializer reads
     # library_name / book_title.
     queryset = BookCopy.objects.select_related('library', 'book').all()
@@ -112,15 +132,19 @@ class BookCopyListView(LibraryScopedQuerysetMixin, generics.ListAPIView):
     serializer_class = BookCopySerializer
     pagination_class = BookCopyPagination
 
-    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    # StableOrderingFilter adds the copy's id after whatever sort is used,
+    # so copies with the same date keep one fixed order and paging never
+    # repeats or skips one (see core/ordering.py).
+    filter_backends = [DjangoFilterBackend, SearchFilter, StableOrderingFilter]
     filterset_class = BookCopyFilter
-    search_fields = ['barcode', 'book__title', 'library__name', 'shelf_location']
+    search_fields = COPY_SEARCH_FIELDS
     ordering_fields = ['acquired_at', 'created_at']
-    ordering = ['-created_at']  # stable default so pagination doesn't shift between requests
+    # Newest first; becomes ORDER BY created_at DESC, id DESC. The index
+    # in sql/book_copies_list_indexes.sql matches exactly this order.
+    ordering = ['-created_at']
 
 
 class BookCopyDetailView(LibraryScopedQuerysetMixin, generics.RetrieveAPIView):
-    permission_classes = [IsAdminOrLibrarian]
     """
     GET /api/book-copies/<identifier>/
 
@@ -141,6 +165,8 @@ class BookCopyDetailView(LibraryScopedQuerysetMixin, generics.RetrieveAPIView):
     details, with no extra code needed in get_object() itself.
     """
 
+    permission_classes = [IsAdminOrLibrarian]
+
     queryset = BookCopy.objects.select_related('library', 'book').all()
     serializer_class = BookCopySerializer
 
@@ -148,21 +174,61 @@ class BookCopyDetailView(LibraryScopedQuerysetMixin, generics.RetrieveAPIView):
         identifier = self.kwargs['identifier']
         queryset = self.filter_queryset(self.get_queryset())
 
-        # A real UUID string -> look up by pk. Anything else (e.g. a
-        # barcode like "LIB-0001") -> look up by barcode instead.
+        # Not a UUID (e.g. "9780132350884-MAIN-0001") -> it can only be a
+        # barcode: one query.
+        #
+        # UUID-shaped -> it is USUALLY a copy id, but a custom barcode can
+        # also look like a UUID (e.g. labels printed by an older system).
+        # The old code only tried the id, so such a barcode could never be
+        # scanned (404). Now: try the id first, then the barcode. Both are
+        # unique, indexed lookups, and the second one only runs when the
+        # first finds nothing. Both use the SCOPED queryset, so another
+        # library's copy is still a 404.
         try:
             uuid.UUID(identifier)
-            lookup = Q(pk=identifier)
+            looks_like_id = True
         except ValueError:
-            lookup = Q(barcode=identifier)
+            looks_like_id = False
 
-        obj = get_object_or_404(queryset, lookup)
+        obj = queryset.filter(pk=identifier).first() if looks_like_id else None
+        if obj is None:
+            obj = get_object_or_404(queryset, barcode=identifier)
         self.check_object_permissions(self.request, obj)
         return obj
 
 
+def _next_free_sequences(prefixes, library_pks):
+    """
+    {prefix: next free sequence number} for every barcode prefix, with
+    ONE query.
+
+    Fetches every barcode in the involved libraries that starts with any
+    of the prefixes (WHERE library_id IN (...) AND (barcode LIKE 'p1-%'
+    OR barcode LIKE 'p2-%' ...)), then groups them by prefix in Python.
+    A generated barcode is '<prefix>-<NNNN>', so everything before the
+    LAST '-' is its prefix. highest_sequence() then ignores anything that
+    isn't '<prefix>-<digits>' (custom barcodes), exactly as before.
+    """
+    if not prefixes:
+        return {}
+    matches_any_prefix = Q()
+    for prefix in prefixes:
+        matches_any_prefix |= Q(barcode__startswith=f'{prefix}-')
+    barcodes_by_prefix = defaultdict(list)
+    for barcode in (
+        BookCopy.objects
+        .filter(library_id__in=library_pks)
+        .filter(matches_any_prefix)
+        .values_list('barcode', flat=True)
+    ):
+        barcodes_by_prefix[barcode.rsplit('-', 1)[0]].append(barcode)
+    return {
+        prefix: highest_sequence(barcodes_by_prefix.get(prefix, ()), prefix) + 1
+        for prefix in prefixes
+    }
+
+
 class BookCopyCreateView(APIView):
-    permission_classes = [IsAdminOrLibrarian]
     """
     POST /api/book-copies/add/
 
@@ -191,6 +257,8 @@ class BookCopyCreateView(APIView):
     shared Book row, so different libraries never wait on each other.
     """
 
+    permission_classes = [IsAdminOrLibrarian]
+
     def post(self, request, *args, **kwargs):
         is_batch_request = isinstance(request.data, list)
         specs_data = request.data if is_batch_request else [request.data]
@@ -204,6 +272,29 @@ class BookCopyCreateView(APIView):
         spec_serializer = BookCopyCreateSpecSerializer(data=specs_data, many=True)
         spec_serializer.is_valid(raise_exception=True)
         specs = spec_serializer.validated_data
+
+        # ---- Do the libraries and books exist? ONE query each. ----
+        # The serializer only checks that `library`/`book` are well-formed
+        # UUIDs. It used to use PrimaryKeyRelatedField, which runs one
+        # SELECT per item and per field: 200 queries for 100 items. Here
+        # every id is looked up at once (in_bulk = WHERE pk IN (...)), and
+        # a missing one gets the SAME per-item 400 error as before.
+        libraries_by_pk = Library.objects.in_bulk({spec['library'] for spec in specs})
+        books_by_pk = Book.objects.in_bulk({spec['book'] for spec in specs})
+        item_errors = []
+        for spec in specs:
+            errors = {}
+            for field, found in (('library', libraries_by_pk), ('book', books_by_pk)):
+                if spec[field] not in found:
+                    errors[field] = [f'Invalid pk "{spec[field]}" - object does not exist.']
+            item_errors.append(errors)
+        if any(item_errors):
+            return Response(item_errors, status=status.HTTP_400_BAD_REQUEST)
+        # From here on spec['library'] / spec['book'] are model objects,
+        # exactly as PrimaryKeyRelatedField used to provide them.
+        for spec in specs:
+            spec['library'] = libraries_by_pk[spec['library']]
+            spec['book'] = books_by_pk[spec['book']]
 
         # ---- Library scoping (pattern C): a librarian may only create
         # copies for their own library. Admins (None) may use any. ----
@@ -289,8 +380,26 @@ class BookCopyCreateView(APIView):
 
                 # Next free sequence number per prefix. Keyed by PREFIX
                 # (not by book) so two different books that happen to
-                # share a prefix draw from ONE counter.
-                next_sequence_by_prefix = {}
+                # share a prefix draw from ONE counter. Worked out for
+                # every prefix in the request with ONE query (it used to
+                # be one query per prefix), AFTER the library locks
+                # above, so no other creator can add numbers meanwhile.
+                def prefix_for(spec):
+                    book = spec['book']
+                    return build_prefix(
+                        isbn=book.isbn_13 or book.isbn_10,
+                        title=book.title,
+                        # The Library field is `library_code` (there is no
+                        # `code`). This used to read library.code, which
+                        # crashed every create without a typed barcode
+                        # with a 500 (see AutoBarcodeTests).
+                        library_code=locked_libraries[spec['library'].pk].library_code,
+                    )
+
+                next_sequence_by_prefix = _next_free_sequences(
+                    {prefix_for(spec) for spec in specs if not spec.get('barcode')},
+                    library_pks,
+                )
                 new_copies = []
 
                 for spec in specs:
@@ -318,24 +427,7 @@ class BookCopyCreateView(APIView):
                         continue
 
                     # -- Auto-generated barcodes.
-                    prefix = build_prefix(
-                        isbn=book.isbn_13 or book.isbn_10,
-                        title=book.title,
-                        library_code=library.code,
-                    )
-
-                    if prefix not in next_sequence_by_prefix:
-                        # One query the FIRST time we see this prefix.
-                        # Filtering by library_id uses an existing index
-                        # and keeps the scan inside one tenant's rows.
-                        existing_barcodes = (
-                            BookCopy.objects
-                            .filter(library_id=library.pk, barcode__startswith=f'{prefix}-')
-                            .values_list('barcode', flat=True)
-                        )
-                        next_sequence_by_prefix[prefix] = (
-                            highest_sequence(existing_barcodes, prefix) + 1
-                        )
+                    prefix = prefix_for(spec)
 
                     for _ in range(spec['quantity']):
                         sequence = next_sequence_by_prefix[prefix]
@@ -373,7 +465,8 @@ class BookCopyCreateView(APIView):
         # A set() collapses e.g. "50 copies of the same book" down to
         # ONE sync call instead of 50 identical ones.
         touched_pairs = {(copy.library_id, copy.book_id) for copy in new_copies}
-        sync_inventory_many(touched_pairs)
+        # One batched recount for every book (logs, never raises).
+        sync_inventory_batch(touched_pairs)
 
         # `new_copies` already hold their library and book objects, so
         # serializing them triggers no extra queries.
@@ -414,7 +507,6 @@ class BookCopyUpdateSerializer(BookCopySerializer):
 
 
 class BookCopyUpdateView(LibraryScopedQuerysetMixin, generics.UpdateAPIView):
-    permission_classes = [IsAdminOrLibrarian]
     """
     PUT (full) / PATCH (partial) /api/book-copies/<pk>/update/
 
@@ -425,6 +517,8 @@ class BookCopyUpdateView(LibraryScopedQuerysetMixin, generics.UpdateAPIView):
     `library`, `book` and `barcode` are read-only on this endpoint —
     see BookCopyUpdateSerializer above for why.
     """
+
+    permission_classes = [IsAdminOrLibrarian]
     queryset = BookCopy.objects.all()
     serializer_class = BookCopyUpdateSerializer
     lookup_field = 'pk'
@@ -484,14 +578,15 @@ class BookCopyUpdateView(LibraryScopedQuerysetMixin, generics.UpdateAPIView):
         serializer.instance = copy
 
         if 'status' in changed:
-            sync_inventory_for_copy(copy)
+            # The change is already committed; a failed sync is logged,
+            # not answered with a 500 (see the import at the top).
+            sync_inventory_pairs({(copy.library_id, copy.book_id)})
 
 
 MAX_BULK_UPDATE_SIZE = 1000
 
 
 class BookCopyBulkUpdateView(APIView):
-    permission_classes = [IsAdminOrLibrarian]
     """
     PATCH /api/book-copies/bulk-update/
 
@@ -537,6 +632,8 @@ class BookCopyBulkUpdateView(APIView):
     counters), it must be triggered manually after the call.
     """
 
+    permission_classes = [IsAdminOrLibrarian]
+
     def patch(self, request, *args, **kwargs):
         # ---- 1. Cheap guard: reject oversized batches up front. ----
         if len(request.data) > MAX_BULK_UPDATE_SIZE:
@@ -581,8 +678,16 @@ class BookCopyBulkUpdateView(APIView):
             # loans/reservations that merely point at them), ORDER BY id
             # so two bulk requests always lock in the same order and can't
             # deadlock.
+            # select_related: the response below shows library_name and
+            # book_title for every copy. Without it, Django fetched each
+            # copy's library and book separately when the serializer asked
+            # for them: 2 extra queries per copy (2,000 for 1,000 copies,
+            # about 1 s). With it they come in this same query (a JOIN).
+            # of=('self',) still locks ONLY the book_copies rows; the
+            # joined library and book rows are just read.
             existing_copies = scope_queryset_to_library(
                 BookCopy.objects
+                .select_related('library', 'book')
                 .select_for_update(of=('self',), no_key=True)
                 .filter(id__in=requested_ids)
                 .order_by('pk'),
@@ -655,7 +760,7 @@ class BookCopyBulkUpdateView(APIView):
             for copy, touched_fields in rows_to_write
             if 'status' in touched_fields
         }
-        sync_inventory_many(touched_pairs)
+        sync_inventory_batch(touched_pairs)  # batched; logs, never raises
 
         # ---- 7. Serialize the in-memory objects we just updated. ----
         response_serializer = BookCopySerializer(
@@ -665,7 +770,6 @@ class BookCopyBulkUpdateView(APIView):
 
 
 class BookCopyExportView(ExportViewMixin, LibraryScopedQuerysetMixin, generics.GenericAPIView):
-    permission_classes = [IsAdminOrLibrarian]
     """
     GET /api/book-copies/export/?format=csv|json
 
@@ -688,12 +792,14 @@ class BookCopyExportView(ExportViewMixin, LibraryScopedQuerysetMixin, generics.G
     earlier chunks. Acceptable trade-off for a read-only export.
     """
 
+    permission_classes = [IsAdminOrLibrarian]
+
     queryset = BookCopy.objects.select_related('library', 'book').all()
     serializer_class = BookCopySerializer
 
-    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filter_backends = [DjangoFilterBackend, SearchFilter, StableOrderingFilter]
     filterset_class = BookCopyFilter
-    search_fields = ['barcode', 'book__title', 'library__name', 'shelf_location']
+    search_fields = COPY_SEARCH_FIELDS
     ordering_fields = ['acquired_at', 'created_at']
     ordering = ['-created_at']
 
@@ -723,7 +829,6 @@ class _ImportRaced(Exception):
 
 
 class BookCopyImportView(APIView):
-    permission_classes = [IsAdminOrLibrarian]
     """
     POST /api/book-copies/import/ — CSV upload (multipart/form-data,
     field "file"). Required columns: library, book, barcode. Optional:
@@ -753,11 +858,15 @@ class BookCopyImportView(APIView):
       - a librarian names a library other than their own
       - a NEW barcode is already used by a copy the librarian can't see
         (barcodes are unique across ALL libraries)
+      - an EXISTING barcode's row names a different library or book than
+        the copy has (a copy's library and book are permanent)
 
     If a concurrent request changes the data between our checks and our
     write (rare), the whole import is rolled back and answered with
     409 so the caller can safely retry.
     """
+
+    permission_classes = [IsAdminOrLibrarian]
 
     parser_classes = [MultiPartParser]
 
@@ -886,8 +995,13 @@ class BookCopyImportView(APIView):
         # (a) Copies this user is ALLOWED to see/edit -> update candidates.
         existing_by_barcode = {
             copy.barcode: copy
+            # select_related: phase 4 names the copy's real library and
+            # book in an error message when a row disagrees with them,
+            # and this avoids one extra query per such row.
             for copy in scope_queryset_to_library(
-                BookCopy.objects.filter(barcode__in=all_barcodes), request.user
+                BookCopy.objects.select_related('library', 'book')
+                .filter(barcode__in=all_barcodes),
+                request.user,
             )
         }
 
@@ -962,10 +1076,38 @@ class BookCopyImportView(APIView):
                 # UPDATE. Scoping (pattern B) was already enforced by the
                 # scoped lookup in phase 2: a librarian's dictionary only
                 # contains their own library's copies.
-                # NOTE: only the optional columns are applied; the row's
-                # `library` and `book` cells are validated but do not
-                # move an existing copy.
                 #
+                # The row's `library` and `book` cells must AGREE with the
+                # copy. A copy's library and book are permanent (see the
+                # trigger in sql/book_copy_identity_lock.sql), so a row
+                # that disagrees can't mean "move it": it is a mistake in
+                # the file (wrong barcode, or wrong id pasted). This used
+                # to be silently ignored and the row counted as "updated",
+                # which hid the mistake; now it is a row error and the copy
+                # is left untouched. Naming the copy's real library/book is
+                # safe: the requester can already see this copy (scoped
+                # lookup above). Comparing ids read without a lock is safe
+                # too, because these two columns can never change.
+                identity_errors = {}
+                if existing_copy.library_id != library.pk:
+                    identity_errors['library'] = (
+                        f'This barcode belongs to a copy in library '
+                        f'{existing_copy.library.library_code}. A copy cannot '
+                        f'move to another library.'
+                    )
+                if existing_copy.book_id != book.pk:
+                    identity_errors['book'] = (
+                        f'This barcode belongs to a copy of '
+                        f'"{existing_copy.book.title}". A copy cannot change '
+                        f'to another book.'
+                    )
+                if identity_errors:
+                    errors.append({
+                        'row': row_number, 'barcode': barcode,
+                        'errors': identity_errors,
+                    })
+                    continue
+
                 # Only columns PRESENT in this row are set, and only
                 # those are recorded as touched. Nothing here reads or
                 # relies on an untouched column's current value, so a
@@ -1130,7 +1272,7 @@ class BookCopyImportView(APIView):
                 for copy, touched_fields in to_update
                 if 'status' in touched_fields
             }
-            sync_inventory_many(touched_pairs)
+            sync_inventory_batch(touched_pairs)  # batched; logs, never raises
 
         return Response(
             {
@@ -1144,10 +1286,9 @@ class BookCopyImportView(APIView):
 
 
 class BookCopyStatisticsView(APIView):
-    permission_classes = [IsAdminOrLibrarian]
     """
         Returns counts/breakdowns, not individual rows.
-        GET /api/book-copies/statistics/ — dashboard-style aggregate numbers,
+        GET /api/book-copies/stats/ — dashboard-style aggregate numbers,
         computed in the database (not by looping over rows in Python).
 
         LIBRARY SCOPING (pattern B): the base queryset is scoped once,
@@ -1159,28 +1300,46 @@ class BookCopyStatisticsView(APIView):
         a single entry (their own); for an admin, every library shows.
     """
 
+    permission_classes = [IsAdminOrLibrarian]
+
     def get(self, request, *args, **kwargs):
         queryset = scope_queryset_to_library(BookCopy.objects.all(), request.user)
-        total_copies = queryset.count()
 
-        # GROUP BY status, then fill in any status with zero copies so
-        # the frontend doesn't have to guess "missing" vs "zero".
-        status_breakdown = queryset.values('status').annotate(count=Count('id'))
-        by_status = {row['status']: row['count'] for row in status_breakdown}
+        # timezone.now() (not datetime.now()) respects USE_TZ settings.
+        thirty_days_ago = timezone.now() - timedelta(days=30)
+
+        # ONE pass over the copies for every single-number answer.
+        # Each Count(..., filter=Q(...)) becomes "COUNT(id) FILTER (WHERE
+        # ...)" in SQL: Postgres reads each row once and adds it to every
+        # counter whose condition it meets. This used to be 5 separate
+        # queries (total, by status, by condition, last 30 days, missing
+        # shelf), i.e. 5 passes over the same rows.
+        counters = {'total_copies': Count('id')}
+        for value, _label in BookCopy.STATUS_CHOICES:
+            counters[f'status__{value}'] = Count('id', filter=Q(status=value))
+        for value, _label in BookCopy.CONDITION_CHOICES:
+            counters[f'condition__{value}'] = Count('id', filter=Q(condition=value))
+        counters['copies_acquired_last_30_days'] = Count(
+            'id', filter=Q(acquired_at__gte=thirty_days_ago)
+        )
+        # Q lets us OR two conditions (null or empty string).
+        counters['copies_missing_shelf_location'] = Count(
+            'id', filter=Q(shelf_location__isnull=True) | Q(shelf_location__exact='')
+        )
+        totals = queryset.aggregate(**counters)
+
+        # Every status / condition is listed, with 0 when there are none,
+        # so the frontend doesn't have to guess "missing" vs "zero".
         by_status = {
-            choice_value: by_status.get(choice_value, 0)
-            for choice_value, _label in BookCopy.STATUS_CHOICES
+            value: totals[f'status__{value}'] for value, _label in BookCopy.STATUS_CHOICES
         }
-
-        condition_breakdown = queryset.values('condition').annotate(count=Count('id'))
-        by_condition = {row['condition']: row['count'] for row in condition_breakdown}
         by_condition = {
-            choice_value: by_condition.get(choice_value, 0)
-            for choice_value, _label in BookCopy.CONDITION_CHOICES
+            value: totals[f'condition__{value}'] for value, _label in BookCopy.CONDITION_CHOICES
         }
 
-        # No fixed list of libraries to fill zeros for — only libraries
-        # with at least one copy show up here, sorted by count desc.
+        # The second (and last) query: a list with one entry per library,
+        # so it can't be part of the single-number pass above. Only
+        # libraries with at least one copy show up, sorted by count desc.
         library_breakdown = (
             queryset
             .values('library__library_id', 'library__name')
@@ -1196,24 +1355,13 @@ class BookCopyStatisticsView(APIView):
             for row in library_breakdown
         ]
 
-        # timezone.now() (not datetime.now()) respects USE_TZ settings.
-        thirty_days_ago = timezone.now() - timedelta(days=30)
-        copies_acquired_last_30_days = queryset.filter(
-            acquired_at__gte=thirty_days_ago
-        ).count()
-
-        # Q lets us OR two conditions (null or empty string).
-        copies_missing_shelf_location = queryset.filter(
-            Q(shelf_location__isnull=True) | Q(shelf_location__exact='')
-        ).count()
-
         data = {
-            'total_copies': total_copies,
+            'total_copies': totals['total_copies'],
             'by_status': by_status,
             'by_condition': by_condition,
             'by_library': by_library,
-            'copies_acquired_last_30_days': copies_acquired_last_30_days,
-            'copies_missing_shelf_location': copies_missing_shelf_location,
+            'copies_acquired_last_30_days': totals['copies_acquired_last_30_days'],
+            'copies_missing_shelf_location': totals['copies_missing_shelf_location'],
         }
 
         return Response(data)

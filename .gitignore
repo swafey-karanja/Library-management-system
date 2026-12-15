@@ -1,0 +1,4 @@
+# Local backups made while fixing the backend (copies of files from before
+# each change, plus the patch scripts used). Kept on this machine only;
+# never part of the repository.
+.merge_backup_*/

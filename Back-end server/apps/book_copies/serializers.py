@@ -94,15 +94,13 @@ class BookCopyCreateSpecSerializer(serializers.Serializer):
     spec doesn't map 1:1 onto a row when quantity > 1.
     """
 
-    # Reach Library/Book through BookCopy's own FK definitions rather
-    # than importing them directly (keeps this decoupled from exactly
-    # how those apps are structured).
-    library = serializers.PrimaryKeyRelatedField(
-        queryset=BookCopy._meta.get_field('library').related_model.objects.all()
-    )
-    book = serializers.PrimaryKeyRelatedField(
-        queryset=BookCopy._meta.get_field('book').related_model.objects.all()
-    )
+    # Plain UUIDs, NOT PrimaryKeyRelatedField. A PrimaryKeyRelatedField
+    # checks that the object exists with one SELECT per item and per
+    # field (200 queries for a 100-item request). BookCopyCreateView
+    # instead looks up all libraries and all books with one query each
+    # and reports a missing one for that item, with the same message.
+    library = serializers.UUIDField()
+    book = serializers.UUIDField()
 
     # Optional explicit barcode — only valid when quantity is 1 (checked below).
     barcode = serializers.CharField(max_length=100, required=False, allow_blank=True)
