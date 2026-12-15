@@ -59,9 +59,8 @@ class Book(models.Model):
     # many-to-many relationship, but we're mirroring your schema as-is.
     authors = models.CharField(max_length=255)
 
-    # SQL: publication_year DATE
-    # Slightly unusual naming (it's a full DATE, not just a year), but we
-    # mirror it faithfully. DateField maps to Postgres' DATE type.
+    # SQL: publication_year INTEGER (just the year, e.g. 1997).
+    # The API accepts 1 up to next year (serializers.validate_publication_year).
     publication_year = models.IntegerField(blank=True, null=True)
 
     # SQL: genre VARCHAR(100)
@@ -119,6 +118,12 @@ class Book(models.Model):
             models.Index(fields=["authors"], name="idx_books_authors"),
             models.Index(fields=["genre"], name="idx_books_genre"),
         ]
+        # Also in the database, from sql/books_search_indexes.sql (not
+        # listed above because they are expression / trigram indexes):
+        #   idx_books_{title,subtitle,authors,isbn_13,isbn_10}_trgm
+        #       GIN (upper(<column>::text) gin_trgm_ops)  -> ?search= and
+        #       the text filters ("contains" searches)
+        #   idx_books_genre_upper  (upper(genre::text))   -> ?genre=
 
         # Nice-to-haves for Django admin / shell readability.
         verbose_name = "Book"

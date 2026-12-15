@@ -1,5 +1,13 @@
 import uuid
+from django.core.validators import RegexValidator
 from django.db import models
+
+# 1 to 10 capital letters or digits. Barcodes contain the code, so it is
+# kept to characters that are safe on a label and in a URL.
+LIBRARY_CODE_VALIDATOR = RegexValidator(
+    regex=r"^[A-Z0-9]{1,10}$",
+    message="Library code must be 1 to 10 capital letters or digits, e.g. MAIN.",
+)
 
 
 class Library(models.Model):
@@ -56,12 +64,24 @@ class Library(models.Model):
         editable=False,
     )
 
+    # The short code of the library, e.g. "MAIN". It is part of every
+    # automatically made barcode of this library's copies
+    # ("9780141439518-MAIN-0001", see apps/book_copies/barcode.py), so:
+    #   - it is REQUIRED (an empty code made barcodes like "...--0001", and
+    #     the second library with an empty code crashed the create with a
+    #     500, because codes are unique);
+    #   - it is PERMANENT once the library exists (changing it would leave
+    #     the barcodes already printed on books pointing at a code that no
+    #     longer exists). The serializer and the Django admin refuse a
+    #     change, and sql/library_code_lock.sql makes the database refuse it.
+    # The validator below is used by the Django admin form and by the API.
     library_code = models.CharField(
         max_length=10,
         unique=True,
         null=False,
         blank=False,
-        help_text="Short human-readable branch code, e.g. 'MAIN', 'WEST'.",
+        validators=[LIBRARY_CODE_VALIDATOR],
+        help_text="Short branch code in capitals, e.g. 'MAIN', 'WEST'. Cannot be changed later.",
     )
 
     # --- Core fields ---
@@ -148,3 +168,24 @@ class Library(models.Model):
 
     def __str__(self):
         return self.name
+
+    @property
+    def is_open(self):
+        """
+        False when the library has been closed (status "inactive").
+
+        What "inactive" means (decided 2026-12-15): the library's data is
+        kept untouched and an admin can switch it back, but meanwhile
+          - its librarians can't log in (User.is_active),
+          - no new loans (borrow_transactions checkout views),
+          - no new members (members create and import).
+        Returns, and everything else that only reads or closes things,
+        keep working, so books that are out can still come back.
+        """
+        return self.status == self.Status.ACTIVE
+
+
+# The answer given when something is refused because the library is closed.
+LIBRARY_INACTIVE_MESSAGE = (
+    "This library is inactive. An admin can reactivate it in the library settings."
+)

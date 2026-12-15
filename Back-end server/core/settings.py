@@ -241,7 +241,41 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": ("rest_framework.permissions.IsAuthenticated",),
     # Return clean JSON error responses instead of HTML error pages.
     "EXCEPTION_HANDLER": "rest_framework.views.exception_handler",
+    # Rate limits for the endpoints anyone can call without logging in
+    # (login, token, password reset, activation). Each name is a `scope`
+    # in core/throttles.py, which explains why each limit exists.
+    # Format: "<number>/<sec|min|hour|day>". Too many requests → 429.
+    "DEFAULT_THROTTLE_RATES": {
+        "login_ip": "20/min",
+        "login_email": "10/min",
+        "password_reset_ip": "10/hour",
+        "password_reset_email": "3/hour",
+        "email_link_ip": "20/min",
+        "token_refresh_ip": "60/min",
+    },
+    # How many proxies (nginx, a load balancer...) sit in front of Django.
+    # Leave NUM_PROXIES unset when clients connect to Django directly.
+    # Behind a proxy, set it (usually 1): otherwise every request seems to
+    # come from the proxy's own IP and ALL users share one per-IP limit.
+    "NUM_PROXIES": int(os.environ["NUM_PROXIES"]) if os.environ.get("NUM_PROXIES") else None,
 }
+
+# ---------------------------------------------------------------------------
+# CACHE — where the rate-limit counters above are kept
+# ---------------------------------------------------------------------------
+# With no CACHE_URL, Django uses a memory cache inside each server process.
+# That's fine on a laptop, but in production with several worker
+# processes each one counts separately (an attacker gets N times the
+# limit) and a restart resets every counter. Point CACHE_URL at Redis
+# (the same server Celery uses is fine, ideally another db number), e.g.
+#   CACHE_URL=redis://localhost:6379/1
+if os.environ.get("CACHE_URL"):
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": os.environ["CACHE_URL"],
+        }
+    }
 
 # ---------------------------------------------------------------------------
 # SIMPLE JWT — JSON Web Token Configuration
@@ -266,6 +300,15 @@ SIMPLE_JWT = {
     # We include user_id so every view can know who made the request.
     "USER_ID_FIELD": "user_id",
     "USER_ID_CLAIM": "user_id",
+    # Log out every session when a password changes. Each token carries a
+    # fingerprint of the password hash at the time it was issued (claim
+    # "hash_password"); on every request it is compared with the CURRENT
+    # hash, so after a password change (or reset) old tokens get 401.
+    # Without this, a stolen token kept working for up to 24 hours (access)
+    # or 7 days (refresh) even after the victim changed their password.
+    # Note: switching this on also logs out everyone once, because tokens
+    # issued before have no fingerprint at all.
+    "CHECK_REVOKE_TOKEN": True,
 }
 
 # ---------------------------------------------------------------------------

@@ -44,6 +44,42 @@ class UserStatus:
 # field instead of Django's default `username`.
 class UserManager(BaseUserManager):
 
+    @staticmethod
+    def clean_email(email):
+        """
+        The ONE way an email address is tidied before it is stored or
+        looked up: spaces trimmed, whole address lower-cased.
+
+        Why the whole address: Django's own normalize_email() lower-cases
+        only the domain ("Jane@X.COM" -> "Jane@x.com"), but login lower-cased
+        what the user typed, so an account saved as "Jane@x.com" could
+        never log in. In practice mailboxes are case-insensitive, so
+        "Jane@x.com" and "jane@x.com" are the same person and must be one
+        account.
+        """
+        return email.strip().lower()
+
+    def get_by_natural_key(self, email):
+        """
+        Find the account for an email typed at login, ignoring upper/lower
+        case. Django's authenticate() (used by /api/v1/auth/token/ and the
+        Django admin login) calls this, and so do our own login and
+        password-reset views, so all of them behave the same.
+
+        email__iexact is a case-insensitive match. It is fast because of the
+        unique index on upper(email) (sql/users_email_unique.sql).
+
+        Until that SQL has been run, the table may still hold two accounts
+        whose emails differ only in case; then we fall back to the exact
+        spelling (and DoesNotExist if neither matches exactly), instead
+        of crashing with MultipleObjectsReturned.
+        """
+        email = email.strip()
+        matches = list(self.filter(email__iexact=email)[:2])
+        if len(matches) == 1:
+            return matches[0]
+        return self.get(email=email)
+
     def create_user(
         self, email, password, name, role, status, library_id, **extra_fields
     ):
@@ -52,7 +88,7 @@ class UserManager(BaseUserManager):
         if not password:
             raise ValueError("A password is required.")
 
-        email = self.normalize_email(email)
+        email = self.clean_email(email)
         user = self.model(
             email=email,
             name=name,
@@ -160,7 +196,27 @@ class User(AbstractBaseUser):
 
     @property
     def is_active(self):  # type: ignore
-        return self.status == UserStatus.ACTIVE
+        """
+        May this account log in / use its tokens right now?
+
+        Django, DRF and SimpleJWT all ask this: at login, and on EVERY
+        request made with a token, so a change takes effect at once.
+
+        - The account itself must be "active".
+        - A librarian (or old "user" account) also needs its LIBRARY to be
+          active: closing a library logs its staff out. Admins are not tied
+          to one library's data (they manage every library), so a closed
+          home library doesn't lock an admin out; otherwise closing the
+          wrong library could lock out every admin.
+
+        Reading self.library costs one small query (by primary key) the
+        first time per request; Django then keeps it on the object.
+        """
+        if self.status != UserStatus.ACTIVE:
+            return False
+        if self.is_admin:
+            return True
+        return self.library.is_open
 
     @property
     def is_admin(self):

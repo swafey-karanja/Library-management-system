@@ -101,7 +101,9 @@ def validate_lending_settings(enabled_modules):
     """
     errors = {}
     for key, check in _CHECKS.items():
-        if key in enabled_modules:
+        # None means "remove this setting, use the default" (see
+        # LibrarySerializer.update), so it's always allowed.
+        if enabled_modules.get(key) is not None:
             _value, error = check(enabled_modules[key])
             if error:
                 errors[key] = error

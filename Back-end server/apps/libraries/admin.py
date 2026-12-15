@@ -61,7 +61,7 @@ class LibraryAdmin(admin.ModelAdmin):
         (
             "Identification",
             {
-                "fields": ("library_id", "name", "url"),
+                "fields": ("library_id", "library_code", "name", "url"),
             },
         ),
         (
@@ -73,7 +73,9 @@ class LibraryAdmin(admin.ModelAdmin):
         (
             "Configuration",
             {
-                "fields": ("enabled_modules",),
+                # status is here so a library can be closed ("inactive")
+                # instead of deleted (see has_delete_permission below).
+                "fields": ("status", "enabled_modules"),
             },
         ),
         (
@@ -86,3 +88,29 @@ class LibraryAdmin(admin.ModelAdmin):
 
     # Default ordering for the list page — newest libraries first.
     ordering = ("-created_at",)
+
+    def get_readonly_fields(self, request, obj=None):
+        """
+        library_code can be typed when ADDING a library (obj is None) but
+        is read-only once it exists: it is part of the barcodes already
+        made for the library's copies (see the Library model).
+        """
+        if obj is not None:
+            return self.readonly_fields + ("library_code",)
+        return self.readonly_fields
+
+    def has_delete_permission(self, request, obj=None):
+        """
+        Nobody may delete a library here, admins included.
+
+        Why: deleting a library row also deletes, through ON DELETE
+        CASCADE, its staff accounts, members, copies, and every loan and
+        reservation they ever had: the library's whole history, in one
+        click. (Checked on the test database: a library with one loan left
+        zero loans behind.) To close a library, set its status to
+        "inactive" instead; its data stays, and it can be switched back.
+
+        Returning False removes the Delete button from the edit page and
+        the "Delete selected libraries" action from the list page.
+        """
+        return False

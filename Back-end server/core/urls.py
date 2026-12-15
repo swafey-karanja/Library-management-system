@@ -25,13 +25,20 @@ VERSIONING STRATEGY:
 
 from django.contrib import admin
 from django.urls import path, include
-from rest_framework_simplejwt.views import (
-    TokenObtainPairView,
-    TokenRefreshView,
+
+from core.throttles import throttled_admin_login
+# SimpleJWT's views with our rate limits (and, for refresh, the
+# password-change check) added: see the end of apps/users/views.py.
+from apps.users.views import (
+    ThrottledTokenObtainPairView as TokenObtainPairView,
+    ThrottledTokenRefreshView as TokenRefreshView,
 )
 
 urlpatterns = [
     # Admin dashboard
+    # The admin login page with our login rate limits (core/throttles.py).
+    # It must come BEFORE "admin/" so Django finds it first.
+    path("admin/login/", throttled_admin_login, name="admin-login-throttled"),
     path("admin/", admin.site.urls),
     # Auth Tokens
     path("api/v1/auth/token/", TokenObtainPairView.as_view(), name="token_obtain_pair"),

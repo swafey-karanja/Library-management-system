@@ -29,7 +29,7 @@ from .serializers import (
 )
 from .filters import MemberFilter
 from .tasks import send_member_welcome_email_task, send_member_active_email_task
-from apps.libraries.models import Library
+from apps.libraries.models import LIBRARY_INACTIVE_MESSAGE, Library
 from core.exports import ExportViewMixin
 from core.ordering import StableOrderingFilter
 from core.permissions import (
@@ -252,6 +252,9 @@ class MemberCreateView(generics.CreateAPIView):
         library = serializer.validated_data["library"]
         if not user.is_admin and library.pk != user.library_id:
             raise PermissionDenied("You can only create members for your own library.")
+        # A closed (inactive) library takes no new members (Library.is_open).
+        if not library.is_open:
+            raise ValidationError({"library": [LIBRARY_INACTIVE_MESSAGE]})
 
         # The member and their activation link are saved together: if
         # either fails, neither is kept. The email is queued only after
@@ -661,6 +664,9 @@ class MemberImportView(APIView):
         except (Library.DoesNotExist, ValueError, DjangoValidationError):
             # ValueError / ValidationError: the value isn't even a UUID.
             return None, Response({"detail": "Library not found."}, status=http_status.HTTP_400_BAD_REQUEST)
+        # A closed (inactive) library takes no new members (Library.is_open).
+        if not library.is_open:
+            return None, Response({"detail": LIBRARY_INACTIVE_MESSAGE}, status=http_status.HTTP_400_BAD_REQUEST)
         return library, None
 
     @staticmethod

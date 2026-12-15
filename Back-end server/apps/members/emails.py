@@ -24,6 +24,8 @@ the same shape and doesn't have to learn two different ways of sending
 mail in this codebase.
 """
 
+import html
+
 import resend
 from django.conf import settings
 
@@ -109,6 +111,12 @@ def send_member_active_email(
 def _build_welcome_email_html(
     member_name: str, library_name: str, confirmation_url: str
 ) -> str:
+    # Names are typed by people (or come from an imported CSV): escape
+    # them before pasting into HTML, so a "name" containing HTML tags
+    # (e.g. a fake link) shows as plain text instead of becoming part of
+    # the email. Same fix as apps/users/emails.py.
+    member_name, library_name = html.escape(member_name), html.escape(library_name)
+    confirmation_url = html.escape(confirmation_url)
     return f"""
     <!DOCTYPE html>
     <html>
@@ -196,6 +204,8 @@ def _build_welcome_email_html(
 
 
 def _build_active_email_html(member_name: str, library_name: str) -> str:
+    # Escape before pasting into HTML (see _build_welcome_email_html).
+    member_name, library_name = html.escape(member_name), html.escape(library_name)
     return f"""
     <!DOCTYPE html>
     <html>

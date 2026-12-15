@@ -9,117 +9,158 @@ from apps.libraries.models import Library
 # ---------------------------------------------------------------------------
 # Used when an admin/librarian registers a new system user (POST /api/v1/users/).
 # Handles input validation and secure password hashing before saving.
+# Roles a NEW account can have, and the only roles an admin can give.
+# The model still knows the old "user" role (existing rows may have it),
+# but no account can be created with it or moved to it any more.
+ASSIGNABLE_ROLES = [UserRole.ADMIN, UserRole.LIBRARIAN]
+
+EMAIL_TAKEN = "An account with this email already exists."
+
+
 class UserCreateSerializer(serializers.ModelSerializer):
-    # Declared explicitly so clients send "library_id" (a UUID string),
-    # but DRF validates it against the real Library table via source="library".
-    # Because source="library", the *validated_data* key will be "library"
-    # (holding an actual Library model instance) — not "library_id".
+    """
+    Input for POST /users/ (admins only, see UserListCreateView).
+
+    - role: "admin" or "librarian" only.
+    - status: NOT accepted from the client. Every new account starts
+      "inactive" and becomes active only when its owner clicks the link
+      in the activation email. Before, the client's status was saved as
+      sent, so an account could be created already active with a password
+      chosen by whoever created it, skipping the email step entirely.
+    """
+
     library_id = serializers.PrimaryKeyRelatedField(
         source="library",
         queryset=Library.objects.all(),
     )
-
     password = serializers.CharField(
         write_only=True,
         min_length=8,
         validators=[validate_password],
     )
+    role = serializers.ChoiceField(choices=ASSIGNABLE_ROLES)
+    # Declared by hand so the automatic "unique" check (which compares the
+    # exact spelling, so "Jane@x.com" and "jane@x.com" both passed) is
+    # replaced by the case-insensitive check in validate_email below.
+    email = serializers.EmailField(max_length=255)
 
     class Meta:
         model = User
         fields = [
             "user_id",
-            "library_id",   # <-- was "library"
+            "library_id",
             "name",
             "email",
             "password",
             "role",
             "status",
         ]
-        read_only_fields = ["user_id"]
+        # status is read-only: shown in the response, never taken from input.
+        read_only_fields = ["user_id", "status"]
         extra_kwargs = {
             "password": {"write_only": True},
         }
 
-    # ...validate_email, validate_role unchanged...
+    def validate_email(self, value):
+        """
+        Store every email lower-cased and refuse one that is already used
+        in ANY spelling: "Jane@x.com" is taken if "jane@x.com" exists.
+        (Two people creating the same address at the same moment can both
+        pass this check; the unique index in sql/users_email_unique.sql
+        then refuses the second, and the view turns that into a 400.)
+        """
+        value = User.objects.clean_email(value)
+        if User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError(EMAIL_TAKEN)
+        return value
 
     def create(self, validated_data):
         password = validated_data.pop("password")
         library = validated_data.pop("library")  # a Library instance, from library_id input
-        user = User.objects.create_user(
+        return User.objects.create_user(
             password=password,
-            library_id=library.library_id,  # extract the raw UUID the manager expects
+            library_id=library.library_id,  # the raw UUID the manager expects
+            status=UserStatus.INACTIVE,
             **validated_data,
         )
-        return user
 
 
-# ---------------------------------------------------------------------------
-# UPDATE USER SERIALIZER
-# ---------------------------------------------------------------------------
-# Used for editing an existing user (PATCH /api/v1/users/<id>/).
-# Password changes are intentionally excluded — that's a separate endpoint.
 class UserUpdateSerializer(serializers.ModelSerializer):
+    """
+    Input for PATCH /users/<user_id>/ when an ADMIN edits an account.
+    (Everyone else may only change their own name: UserDetailView checks
+    that before this serializer is used.)
+
+    library_id is declared by hand: listed as a plain name in `fields` it
+    became a read-only field, so changing a user's library was silently
+    ignored.
+    """
+
+    role = serializers.ChoiceField(choices=ASSIGNABLE_ROLES, required=False)
+    status = serializers.ChoiceField(choices=UserStatus.CHOICES, required=False)
+    library_id = serializers.PrimaryKeyRelatedField(
+        source="library", queryset=Library.objects.all(), required=False,
+    )
 
     class Meta:
         model = User
         fields = ["name", "role", "status", "library_id"]
 
-    def validate_role(self, value):
-        valid_roles = [r[0] for r in UserRole.CHOICES]
-        if value not in valid_roles:
-            raise serializers.ValidationError(
-                f"Invalid role. Must be one of: {', '.join(valid_roles)}"
-            )
-        return value
-
-    def validate_status(self, value):
-        valid_statuses = [s[0] for s in UserStatus.CHOICES]
-        if value not in valid_statuses:
-            raise serializers.ValidationError(
-                f"Invalid status. Must be one of: {', '.join(valid_statuses)}"
-            )
-        return value
-
     def update(self, instance, validated_data):
         """
-        `update()` is called by `serializer.save()` when updating an existing object.
-        We only update the fields that were actually sent in the request
-        (partial update behaviour), leaving everything else unchanged.
+        Called by serializer.save() on an existing user. Only the fields
+        actually sent are in validated_data (partial update), so only
+        those change.
         """
-        instance.name = validated_data.get("name", instance.name)
-        instance.role = validated_data.get("role", instance.role)
-        instance.status = validated_data.get("status", instance.status)
-        instance.library_id = validated_data.get("library_id", instance.library_id)
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
         instance.save()
         return instance
 
 
-# ---------------------------------------------------------------------------
-# CHANGE PASSWORD SERIALIZER
-# ---------------------------------------------------------------------------
-# Used for dedicated password change endpoint (POST /api/v1/users/<id>/change-password/).
 class ChangePasswordSerializer(serializers.Serializer):
+    """
+    Input for POST /users/<user_id>/change-password/.
+
+    Context needed: "request" (who is asking) and "user" (whose password
+    changes; ChangePasswordView passes both).
+
+    - Changing YOUR OWN password: current_password is required and must
+      be your current password (so someone who finds your laptop logged
+      in can't lock you out).
+    - An ADMIN setting SOMEONE ELSE's password: no current_password. The
+      admin doesn't know it, and before, the check was done against the
+      ADMIN's own password, which made no sense. "Must differ from the
+      current password" is checked against that user's password.
+    """
 
     # `Serializer` (not ModelSerializer) because we're not saving a model directly —
-    # we're validating two fields and then calling set_password() manually.
-    current_password = serializers.CharField(write_only=True)
+    # we're validating fields and then calling set_password() in the view.
+    current_password = serializers.CharField(write_only=True, required=False)
     new_password = serializers.CharField(
         write_only=True,
         min_length=8,
         validators=[validate_password],
     )
 
-    def validate_current_password(self, value):
-        """Verify the submitted current password matches what's stored."""
-        user = self.context["request"].user
-        if not user.check_password(value):
-            raise serializers.ValidationError("Current password is incorrect.")
-        return value
+    def _is_own_password(self):
+        return self.context["user"].pk == self.context["request"].user.pk
 
     def validate(self, attrs):
-        """Cross-field validation: new password must differ from current."""
-        if attrs["current_password"] == attrs["new_password"]:
+        target = self.context["user"]
+        if self._is_own_password():
+            current = attrs.get("current_password")
+            if not current:
+                raise serializers.ValidationError(
+                    {"current_password": "This field is required."}
+                )
+            if not target.check_password(current):
+                raise serializers.ValidationError(
+                    {"current_password": "Current password is incorrect."}
+                )
+        # check_password() hashes, so compare with the TARGET's stored
+        # password, whoever is asking.
+        if target.check_password(attrs["new_password"]):
             raise serializers.ValidationError(
                 {"new_password": "New password must differ from the current password."}
             )
@@ -155,7 +196,7 @@ class PasswordResetRequestSerializer(serializers.Serializer):
     email = serializers.EmailField()
 
     def validate_email(self, value):
-        return value.lower().strip()
+        return User.objects.clean_email(value)
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,6 @@
 from rest_framework import generics
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.pagination import PageNumberPagination
 from .models import Library
 from .serializers import LibrarySerializer
 from core.permissions import (
@@ -50,8 +52,22 @@ class LibraryCreateView(generics.CreateAPIView):
     serializer_class = LibrarySerializer
 
 
+class LibraryPagination(PageNumberPagination):
+    """
+    50 libraries per page (?page=2 ...). The response becomes
+    {"count", "next", "previous", "results"}, like the other lists.
+    Why: without pages every library came back in one response (1,000
+    libraries: 95 ms, 1.8 MB). Most systems have far fewer, but the list
+    then stays small however many there are.
+    """
+
+    page_size = 50
+    max_page_size = 50
+
+
 class LibraryListView(generics.ListAPIView):
     permission_classes = [IsAdminUser]
+    pagination_class = LibraryPagination
     """
     API endpoint for listing all existing Library records.
     generics.ListAPIView handles GET requests and:
@@ -101,7 +117,9 @@ class LibraryListView(generics.ListAPIView):
         # .order_by("name") gives predictable, alphabetical results -
         # without an explicit ordering, Postgres doesn't guarantee any
         # particular row order across requests.
-        queryset = Library.objects.all().order_by("name")
+        # library_id as a tiebreak keeps the order identical between
+        # requests, so paging never skips or repeats a library.
+        queryset = Library.objects.all().order_by("name", "library_id")
 
         name_query = self.request.query_params.get("name")
         if name_query:
@@ -155,3 +173,26 @@ class LibraryUpdateView(generics.UpdateAPIView):
     # from) to match.
     lookup_field = "library_id"
     lookup_url_kwarg = "library_id"
+
+
+class MyLibraryView(generics.RetrieveAPIView):
+    """
+    GET /api/libraries/mine/ -> the logged-in person's OWN library, read-only.
+
+    Why: every other library endpoint is admin-only, so a librarian's
+    dashboard couldn't even show their library's name, logo, colours or
+    lending rules (loan limit, loan period, fine per day). This returns
+    just that one library; there is no id in the URL, so nobody can ask
+    for another library's details here.
+
+    For an admin it is the library their account belongs to (admins see
+    every library through GET /api/libraries/ anyway).
+    """
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = LibrarySerializer
+
+    def get_object(self):
+        # request.user.library is the account's library (a ForeignKey):
+        # one query by primary key.
+        return self.request.user.library

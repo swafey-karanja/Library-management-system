@@ -1,9 +1,11 @@
 from django.urls import path
-from .views import LibraryCreateView, LibraryListView, LibraryUpdateView
+from .views import LibraryCreateView, LibraryListView, LibraryUpdateView, MyLibraryView
 
 urlpatterns = [
     # End-point for listing all existing libraries
     path("", LibraryListView.as_view(), name="list-libraries"),
+    # The logged-in person's own library, read-only (any staff account).
+    path("mine/", MyLibraryView.as_view(), name="my-library"),
     # End-point for creating a new library entry
     path("add/", LibraryCreateView.as_view(), name="create-library"),
     # <library_id> is a URL parameter — Django captures whatever UUID is

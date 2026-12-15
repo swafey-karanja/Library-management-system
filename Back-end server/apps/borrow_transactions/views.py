@@ -36,6 +36,7 @@ from core.permissions import (
 )
 from apps.members.models import Status as MemberStatus
 from apps.libraries import policy
+from apps.libraries.models import LIBRARY_INACTIVE_MESSAGE
 from .models import BorrowTransaction
 from .serializers import (
     BorrowTransactionSerializer,
@@ -244,6 +245,14 @@ def _lock_member_and_check_limit(member, user, new_loans):
     member_error = _member_checkout_error(fresh, user)
     if member_error is not None:
         return None, member_error
+
+    # A closed (inactive) library lends nothing (see Library.is_open).
+    # Checked here because fresh.library was just read with the member
+    # (select_related above), so it costs no extra query, and it is
+    # re-read inside the transaction. Mostly matters for admins: a
+    # closed library's librarians can't log in at all.
+    if not fresh.library.is_open:
+        return None, Response({'detail': LIBRARY_INACTIVE_MESSAGE}, status=status.HTTP_409_CONFLICT)
 
     active_loan_count = _count_active_loans(fresh)
     loan_limit = _get_active_loan_limit(fresh.library)

@@ -1,3 +1,24 @@
+"""
+emails.py -- USERS module
+
+Builds and sends the two staff-account emails (password reset and
+account activation) through Resend.
+
+These functions are called from apps/users/tasks.py on the Celery
+worker, never from a view. They let errors from Resend propagate: the
+task catches them, logs them and retries (see tasks.py). Before, they
+caught every error and only print()ed it, so a failed send looked like a
+success everywhere.
+
+Every value pasted into the HTML goes through html.escape() first. A
+user's name is typed by a person; without escaping, a name like
+  <a href="https://evil.example">Click here to verify</a>
+became a real link inside an email sent from the library's own address
+(HTML injection). Escaped, it shows up as harmless text:
+  &lt;a href=&quot;https://evil.example&quot;&gt;...
+"""
+import html
+
 import resend
 from django.conf import settings
 
@@ -6,7 +27,7 @@ from django.conf import settings
 resend.api_key = settings.RESEND_API_KEY
 
 
-def send_password_reset_email(user_name: str, to_email: str, reset_url: str) -> bool:
+def send_password_reset_email(user_name: str, to_email: str, reset_url: str) -> None:
     """
     Sends a password reset email via Resend.
 
@@ -16,28 +37,23 @@ def send_password_reset_email(user_name: str, to_email: str, reset_url: str) -> 
         reset_url:  The full frontend URL containing the uid and token.
                     e.g. http://localhost:3000/reset-password?uid=...&token=...
 
-    Returns:
-        True if the email was sent successfully, False otherwise.
+    Raises whatever Resend raises if sending fails (the Celery task
+    retries).
     """
-    try:
-        resend.Emails.send(
-            {
-                "from": settings.RESEND_FROM_EMAIL,
-                "to": [to_email],
-                "subject": "Reset your Library System password",
-                "html": _build_reset_email_html(user_name, reset_url),
-            }
-        )
-        return True
-    except Exception as e:
-        # Log the error but don't raise — the view handles the response.
-        # In production, plug this into a proper logger.
-        print(f"[Email error] Failed to send reset email to {to_email}: {e}")
-        return False
+    resend.Emails.send(
+        {
+            "from": settings.RESEND_FROM_EMAIL,
+            "to": [to_email],
+            "subject": "Reset your Library System password",
+            "html": _build_reset_email_html(user_name, reset_url),
+        }
+    )
 
 
 def _build_reset_email_html(user_name: str, reset_url: str) -> str:
     """Builds the HTML body for the password reset email."""
+    # Escape before pasting into HTML (see the module docstring).
+    user_name, reset_url = html.escape(user_name), html.escape(reset_url)
     return f"""
     <!DOCTYPE html>
     <html>
@@ -126,7 +142,7 @@ def _build_reset_email_html(user_name: str, reset_url: str) -> str:
     """
 
 
-def send_activation_email(user_name: str, to_email: str, activation_url: str) -> bool:
+def send_activation_email(user_name: str, to_email: str, activation_url: str) -> None:
     """
     Sends a welcome + email activation email to a newly created user.
 
@@ -136,22 +152,19 @@ def send_activation_email(user_name: str, to_email: str, activation_url: str) ->
         activation_url:  Full frontend URL with uid + token query params.
                          e.g. http://localhost:3000/activate?uid=...&token=...
     """
-    try:
-        resend.Emails.send(
-            {
-                "from": settings.RESEND_FROM_EMAIL,
-                "to": [to_email],
-                "subject": "Activate your Library System account",
-                "html": _build_activation_email_html(user_name, activation_url),
-            }
-        )
-        return True
-    except Exception as e:
-        print(f"[Email error] Failed to send activation email to {to_email}: {e}")
-        return False
+    resend.Emails.send(
+        {
+            "from": settings.RESEND_FROM_EMAIL,
+            "to": [to_email],
+            "subject": "Activate your Library System account",
+            "html": _build_activation_email_html(user_name, activation_url),
+        }
+    )
 
 
 def _build_activation_email_html(user_name: str, activation_url: str) -> str:
+    # Escape before pasting into HTML (see the module docstring).
+    user_name, activation_url = html.escape(user_name), html.escape(activation_url)
     return f"""
     <!DOCTYPE html>
     <html>

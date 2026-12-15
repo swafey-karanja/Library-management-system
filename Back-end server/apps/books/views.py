@@ -11,40 +11,85 @@ Every view in this file follows the same overall pattern:
 
 import csv
 import io
+import uuid
 
-from django.db.models import Avg, Count, Max, Min
-from django.http import HttpResponse
+from django.db import IntegrityError, transaction
+from django.db.models import Avg, Count, Max, Min, Q
+from django.db.models.functions import Lower
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics, status
-from rest_framework.filters import OrderingFilter, SearchFilter
+from rest_framework.filters import SearchFilter
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from core.permissions import (
-    IsAdminUser,
-    # IsAdminOrLibrarian,
-    # IsSameUserOrAdmin,
-    # IsSameUserOrAdminOrLibrarian,
-)
+from core.exports import ExportViewMixin
+from core.ordering import StableOrderingFilter
+from core.permissions import IsAdminOrLibrarian, IsAdminUser
 
 from .filters import BookFilter
 from .models import Book
-from .serializers import BookBulkUpdateSerializer, BookSerializer
+from .serializers import (
+    BookBulkUpdateSerializer, BookImportRowSerializer, BookSerializer,
+    isbn_conflict_error,
+)
+
+# Most rows one import file may contain (same as members). A bigger file
+# is refused before anything is saved. Read through the module
+# (views.MAX_IMPORT_ROWS) so tests can lower it.
+MAX_IMPORT_ROWS = 5_000
 
 
-class MemberPagination(PageNumberPagination):
+class BookPagination(PageNumberPagination):
     """Caps every books list query at 50 rows per page."""
 
     page_size = 50
     max_page_size = 50
 
 
-# Create your views here.
+class BookSearchMixin:
+    """
+    The search / filter / sort setup, shared by the list and the export so
+    the two always accept the same query parameters. That is what lets an
+    export that is over the row limit be done in parts with the list's own
+    filters, e.g. ?genre=poetry, ?publication_year_max=1950,
+    ?created_at_after=2026-01-01&created_at_before=2026-06-30.
+    """
+
+    queryset = Book.objects.all()
+    filter_backends = [SearchFilter, DjangoFilterBackend, StableOrderingFilter]
+
+    # --- Search (?search=...) -------------------------------------------------
+    # SearchFilter runs a case-insensitive "contains" (ILIKE '%term%')
+    # match across every field listed here, OR'd together - i.e. a book
+    # matches if ANY of these fields contains the search term.
+    # Multiple words in the query (e.g. "?search=harry potter") are
+    # ANDed against each other by default: each word must be found
+    # SOMEWHERE across these fields (not necessarily in the same field).
+    # sql/books_search_indexes.sql makes these searches use indexes.
+    search_fields = ["title", "subtitle", "isbn_10", "isbn_13", "authors"]
+
+    # --- Filter (?genre=..., ?publication_year_min=..., etc.) -------------------
+    # Delegates to the BookFilter class we defined in filters.py.
+    filterset_class = BookFilter
+
+    # --- Sort (?ordering=title or ?ordering=-title for descending) -------------------
+    # Only fields listed here are allowed to be sorted on - this is a
+    # deliberate whitelist, since letting clients sort by ANY field
+    # (via unrestricted raw field names) can leak information about
+    # fields you didn't intend to expose that way.
+    # StableOrderingFilter (core/ordering.py) adds book_id after the
+    # requested field: catalogs have many books with the same title
+    # (editions, "Poems"...), and without a tiebreaker such books could
+    # swap places between page 1 and page 2, so one showed twice and
+    # another never.
+    ordering_fields = ["publication_year", "title", "created_at"]
+    # Default sort applied when the client doesn't specify `?ordering=`.
+    ordering = ["title"]
 
 
-class BookListView(generics.ListAPIView):
+class BookListView(BookSearchMixin, generics.ListAPIView):
     """
     API endpoint for listing Book records - now with search, filter,
     and sort support layered on top of the plain listing.
@@ -98,43 +143,27 @@ class BookListView(generics.ListAPIView):
         narrows further to genre="Fantasy".
     """
 
-    permission_classes = [IsAdminUser]
-    queryset = Book.objects.all()
+    # WHO: admins AND librarians. Librarians need to find a book (and its
+    # book_id) to add copies of it to their library; that is all they can
+    # do with books. Every other endpoint in this file is admin-only. The
+    # catalog is shared by all libraries (books have no library_id), so
+    # there is nothing to scope per library here.
+    permission_classes = [IsAdminOrLibrarian]
     serializer_class = BookSerializer
-    pagination_class = MemberPagination
-
-    filter_backends = [SearchFilter, DjangoFilterBackend, OrderingFilter]
-
-    # --- Search (?search=...) -------------------------------------------------
-    # SearchFilter runs a case-insensitive "contains" (ILIKE '%term%')
-    # match across every field listed here, OR'd together - i.e. a book
-    # matches if ANY of these fields contains the search term.
-    # Multiple words in the query (e.g. "?search=harry potter") are
-    # ANDed against each other by default: each word must be found
-    # SOMEWHERE across these fields (not necessarily in the same field).
-    search_fields = ["title", "subtitle", "isbn_10", "isbn_13", "authors"]
-
-    # --- Filter (?genre=..., ?publication_year_min=..., etc.) -------------------
-    # Delegates to the BookFilter class we defined in filters.py.
-    filterset_class = BookFilter
-
-    # --- Sort (?ordering=title or ?ordering=-title for descending) -------------------
-    # Only fields listed here are allowed to be sorted on - this is a
-    # deliberate whitelist, since letting clients sort by ANY field
-    # (via unrestricted raw field names) can leak information about
-    # fields you didn't intend to expose that way.
-    ordering_fields = ["publication_year", "title", "created_at"]
-    # Default sort applied when the client doesn't specify `?ordering=`.
-    ordering = ["title"]
+    pagination_class = BookPagination
 
 
 class BookCreateView(generics.CreateAPIView):
+    """POST /api/books/add/ -> create one book (admins only)."""
+
     permission_classes = [IsAdminUser]
     queryset = Book.objects.all()
     serializer_class = BookSerializer
 
 
 class BookUpdateView(generics.UpdateAPIView):
+    """PUT/PATCH /api/books/<book_id>/update/ -> edit one book (admins only)."""
+
     permission_classes = [IsAdminUser]
     queryset = Book.objects.all()
     serializer_class = BookSerializer
@@ -149,7 +178,7 @@ class BookUpdateView(generics.UpdateAPIView):
 
 class BookStatsView(APIView):
     """
-    GET /api/books/stats/
+    GET /api/books/stats/  (admins only)
 
     Returns aggregate statistics about the whole `books` table. This is
     a plain APIView (not a generics.* view) because the response isn't
@@ -163,81 +192,97 @@ class BookStatsView(APIView):
         - `.annotate(...)` computes a value PER ROW (or per GROUP, when
           combined with `.values()` first) and returns a queryset, not
           a single dict.
-        Below, we use `.aggregate()` for single overall numbers, and
-        `.values(...).annotate(...)` for "count per group" breakdowns
-        (the classic Django equivalent of SQL's GROUP BY).
+
+    TWO QUERIES: every single number comes from ONE .aggregate() (the
+    "missing" counts are COUNT(...) FILTER (WHERE ...), computed in the
+    same pass over the table), plus one GROUP BY for the genres. The old
+    version ran 6 queries, reading the whole table 6 times.
     """
 
     permission_classes = [IsAdminUser]
 
-    def get(self, request):
-        total_books = Book.objects.count()
+    # At most this many genres are listed (the most common first). Genre
+    # is free text, so a messy catalog could otherwise return thousands.
+    # books_by_genre_complete says whether the list was cut short.
+    GENRE_LIMIT = 50
 
-        # --- Single-value aggregates -----------------------------------------
-        year_stats = Book.objects.aggregate(
+    def get(self, request):
+        def missing(field):
+            # "Missing" = NULL or empty text. New data stores blanks as
+            # NULL (see serializers.OPTIONAL_TEXT_FIELDS), but older rows
+            # may still hold "".
+            return Count("book_id", filter=Q(**{f"{field}__isnull": True}) | Q(**{field: ""}))
+
+        totals = Book.objects.aggregate(
+            total_books=Count("book_id"),
             earliest_year=Min("publication_year"),
             latest_year=Max("publication_year"),
             average_year=Avg("publication_year"),
+            missing_isbn_13=missing("isbn_13"),
+            missing_isbn_10=missing("isbn_10"),
+            missing_description=missing("description"),
         )
 
-        # --- Books per genre (GROUP BY genre) --------------------------------
-        # .values("genre") groups rows by distinct genre values; the
-        # subsequent .annotate(count=Count(...)) then counts how many
-        # rows fall into each group. .order_by("-count") sorts the
-        # groups from most to least common.
+        # .values("genre") groups rows by genre; .annotate(count=...)
+        # counts each group (SQL: GROUP BY genre). One extra row is
+        # fetched only to know whether there were more than the limit.
         books_by_genre = list(
             Book.objects.values("genre")
             .annotate(count=Count("book_id"))
-            .order_by("-count")
+            .order_by("-count", "genre")[: self.GENRE_LIMIT + 1]
         )
-
-        # --- Data completeness ------------------------------------------------
-        # How many books are missing an ISBN entirely? Useful for
-        # spotting incomplete catalog data.
-        missing_isbn_13 = Book.objects.filter(isbn_13__isnull=True).count()
-        missing_isbn_10 = Book.objects.filter(isbn_10__isnull=True).count()
-        missing_description = Book.objects.filter(
-            description__isnull=True
-        ).count()
+        complete = len(books_by_genre) <= self.GENRE_LIMIT
 
         return Response(
             {
-                "total_books": total_books,
+                "total_books": totals["total_books"],
                 "publication_year": {
-                    "earliest": year_stats["earliest_year"],
-                    "latest": year_stats["latest_year"],
-                    # round() is applied here since Avg() over integers
-                    # returns a float with many decimal places.
+                    "earliest": totals["earliest_year"],
+                    "latest": totals["latest_year"],
+                    # round() since Avg() over integers returns a float
+                    # with many decimal places.
                     "average": (
-                        round(year_stats["average_year"], 1)
-                        if year_stats["average_year"] is not None
+                        round(totals["average_year"], 1)
+                        if totals["average_year"] is not None
                         else None
                     ),
                 },
-                "books_by_genre": books_by_genre,
+                "books_by_genre": books_by_genre[: self.GENRE_LIMIT],
+                "books_by_genre_complete": complete,
                 "data_completeness": {
-                    "missing_isbn_13": missing_isbn_13,
-                    "missing_isbn_10": missing_isbn_10,
-                    "missing_description": missing_description,
+                    "missing_isbn_13": totals["missing_isbn_13"],
+                    "missing_isbn_10": totals["missing_isbn_10"],
+                    "missing_description": totals["missing_description"],
                 },
             }
         )
 
 
-class BookExportView(APIView):
+class BookExportView(ExportViewMixin, BookSearchMixin, generics.GenericAPIView):
     """
-    GET /api/books/export/
+    GET /api/books/export/  (admins only) -> CSV (default) or ?format=json
 
-    Streams every Book row back as a downloadable CSV file, rather than
-    JSON. Browsers/clients hitting this endpoint will be prompted to
-    save/download the response as a file, because of the
-    Content-Disposition header set below.
+    Accepts the same search / filter / ordering parameters as the list
+    (BookSearchMixin), so you can export just part of the catalog.
+
+    Built by core/exports.py (ExportViewMixin), like the loans, copies and
+    members exports:
+    - STREAMED: the old version wrote every row into an HttpResponse,
+      which keeps the whole file in memory until the end (60,000 books
+      with descriptions: 89 MB). Now rows are read 500 at a time and sent
+      as they are written, so memory stays flat.
+    - SAFE IN EXCEL: a cell starting with = + - @ gets a ' in front, so a
+      title like =HYPERLINK(...) can't become a live formula.
+    - SAME ROW LIMIT as every export (core.exports.MAX_EXPORT_ROWS). A
+      bigger catalog is exported in parts using the filters, e.g. by
+      ?created_at_after= / ?created_at_before= ranges, or by genre.
     """
 
     permission_classes = [IsAdminUser]
+    serializer_class = BookSerializer
 
-    # The exact columns to include in the CSV, and their order.
-    CSV_COLUMNS = [
+    # The CSV columns, in order (unchanged).
+    EXPORT_FIELDS = [
         "book_id",
         "title",
         "subtitle",
@@ -250,46 +295,58 @@ class BookExportView(APIView):
         "cover_image",
         "created_at",
     ]
+    EXPORT_FILENAME = "books_export"
 
-    def get(self, request):
-        # HttpResponse (not DRF's Response) is used here because we're
-        # returning a raw file, not a JSON-serializable object - DRF's
-        # Response expects to be rendered by a DRF renderer (JSON,
-        # browsable API, etc.), which isn't what we want for a CSV
-        # download.
-        response = HttpResponse(content_type="text/csv")
-        response["Content-Disposition"] = 'attachment; filename="books_export.csv"'
+    def get(self, request, *args, **kwargs):
+        return self.export(request)
 
-        # csv.writer writes rows to any "file-like" object - HttpResponse
-        # behaves like one (it supports .write()), so we can hand it
-        # straight to the writer instead of building the CSV in memory
-        # first.
-        writer = csv.writer(response)
 
-        # Header row
-        writer.writerow(self.CSV_COLUMNS)
+class _IsbnTaken(Exception):
+    """Raised by BookImportView._save(): see the loop in post()."""
 
-        # .iterator() streams rows from the database in batches instead
-        # of loading the entire table into memory at once - important
-        # once your catalog grows beyond a trivial size.
-        for book in Book.objects.all().iterator():
-            writer.writerow([getattr(book, column) for column in self.CSV_COLUMNS])
 
-        return response
+def _title_author_key(title, authors):
+    """
+    The identity of a book that has no ISBN: its title and authors,
+    ignoring upper/lower case and extra spaces, so "Dune / Frank Herbert"
+    and "dune / FRANK  HERBERT" are the same book.
+    """
+    return (" ".join((title or "").split()).lower(), " ".join((authors or "").split()).lower())
 
 
 class BookImportView(APIView):
     """
-    POST /api/books/import/
+    POST /api/books/import/  (admins only)
     Content-Type: multipart/form-data
     Body: file=<a .csv file>
 
-    Reads a CSV file (same column layout as BookExportView produces)
-    and creates a Book row for every valid row. Invalid rows are
-    skipped and reported back in the response instead of failing the
-    entire import - this is a deliberate choice: if you upload 500 rows
-    and one has a bad ISBN, you'd usually rather get 499 books imported
-    plus a clear error list, rather than nothing imported at all.
+    Reads a CSV file (same column layout as the export; book_id and
+    created_at are ignored) and creates a Book for every valid row that
+    isn't already in the catalog. At most MAX_IMPORT_ROWS rows per file.
+
+    WHICH ROWS ARE DUPLICATES (skipped, and listed in duplicate_rows):
+      - A row WITH an ISBN: when a book with that ISBN-13 or ISBN-10
+        already exists, or an earlier row of the file has it.
+      - A row WITHOUT any ISBN: when a book with the same title and
+        authors already exists (ignoring case and extra spaces), or an
+        earlier row has them. A row that HAS an ISBN is never matched by
+        title, because the same title with a different ISBN is a
+        different edition.
+    So importing the same file twice, or re-importing an export, adds
+    nothing the second time.
+
+    Invalid rows are skipped and reported in failed_rows; the valid rows
+    are still saved. Response status: 201 if any book was created, 200 if
+    the file only had duplicates, 400 if nothing could be created and
+    some rows were invalid.
+
+    HOW (and why it's fast): the old version saved row by row, 3 queries
+    per row (two "ISBN taken?" checks and the INSERT): 1,000 rows took
+    3,000 queries. Now:
+      1. Each row is checked in Python (BookImportRowSerializer). No query.
+      2. Duplicates: ONE query for the file's ISBNs, ONE for its titles.
+      3. All new books are saved with one bulk_create, in one transaction.
+    A handful of queries, however long the file.
     """
 
     permission_classes = [IsAdminUser]
@@ -297,10 +354,8 @@ class BookImportView(APIView):
     # (multipart/form-data) rather than only JSON request bodies.
     parser_classes = [MultiPartParser]
 
-    # Columns we accept from the CSV. Deliberately excludes book_id and
-    # created_at - those are system-generated (see BookSerializer's
-    # read_only_fields), so even if a CSV contains them, we ignore them
-    # here and let the serializer/model defaults take over.
+    # Columns we accept from the CSV. book_id and created_at are not
+    # here: they are always generated by the server.
     IMPORTABLE_COLUMNS = [
         "title",
         "subtitle",
@@ -313,6 +368,10 @@ class BookImportView(APIView):
         "cover_image",
     ]
 
+    # How many times post() checks duplicates again if another request
+    # saved one of our ISBNs just before our INSERT.
+    MAX_ATTEMPTS = 5
+
     def post(self, request):
         uploaded_file = request.FILES.get("file")
         if uploaded_file is None:
@@ -321,43 +380,155 @@ class BookImportView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Uploaded files arrive as bytes; csv.DictReader needs text
-        # lines, so we decode and wrap it in a text stream. io.TextIOWrapper
-        # would also work directly on the file object, but decoding
-        # explicitly here is more transparent for learning purposes.
+        # "utf-8-sig" also removes the invisible BOM character that Excel
+        # puts at the start of a CSV it saves (and our own export writes).
         decoded_text = uploaded_file.read().decode("utf-8-sig")
-        reader = csv.DictReader(io.StringIO(decoded_text))
+        rows = list(csv.DictReader(io.StringIO(decoded_text)))
 
-        created_count = 0
-        failed_rows = []
+        # Read through the module so tests can lower the limit.
+        from apps.books import views as book_views
+        if len(rows) > book_views.MAX_IMPORT_ROWS:
+            return Response(
+                {
+                    "detail": (
+                        f"This file has {len(rows)} rows; the limit is "
+                        f"{book_views.MAX_IMPORT_ROWS}. Split it into smaller files."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        # enumerate(reader, start=2) - start=2 because row 1 is the
-        # header, so the first data row is "row 2" from a human
-        # spreadsheet-reading perspective, which makes error messages
-        # easier to map back to the original file.
-        for row_number, row in enumerate(reader, start=2):
-            # Only pass through columns we actually accept - protects
-            # against unexpected/extra CSV columns being interpreted as
-            # model fields.
-            row_data = {
-                column: row.get(column) or None for column in self.IMPORTABLE_COLUMNS
-            }
+        valid, failed_rows = self._validate_rows(rows)
 
-            serializer = BookSerializer(data=row_data)
-            if serializer.is_valid():
-                serializer.save()
-                created_count += 1
-            else:
-                failed_rows.append({"row": row_number, "errors": serializer.errors})
+        # Normally runs once. Runs again only if another request saved a
+        # book with one of our ISBNs between our duplicate check and our
+        # INSERT: the unique index refuses the INSERT, nothing is saved,
+        # and checking again moves that row to duplicate_rows.
+        for _ in range(self.MAX_ATTEMPTS):
+            duplicate_rows = []
+            new_books = self._find_duplicates(valid, duplicate_rows)
+            try:
+                created = self._save(new_books)
+                break
+            except _IsbnTaken:
+                continue
+        else:
+            return Response(
+                {"detail": "Books were being added at the same time. Please try again."},
+                status=status.HTTP_409_CONFLICT,
+            )
 
+        if created:
+            response_status = status.HTTP_201_CREATED
+        elif failed_rows:
+            response_status = status.HTTP_400_BAD_REQUEST
+        else:
+            response_status = status.HTTP_200_OK
         return Response(
             {
-                "created_count": created_count,
+                "created_count": len(created),
+                "duplicate_count": len(duplicate_rows),
+                "duplicate_rows": duplicate_rows,
                 "failed_count": len(failed_rows),
                 "failed_rows": failed_rows,
             },
-            status=status.HTTP_201_CREATED if created_count else status.HTTP_400_BAD_REQUEST,
+            status=response_status,
         )
+
+    def _validate_rows(self, rows):
+        """
+        Step 1: each row through BookImportRowSerializer (the same rules
+        as adding one book, without a query). enumerate(..., start=2)
+        because row 1 is the header, so row numbers match what a
+        spreadsheet shows. Returns ([(row number, data)], failed rows).
+        """
+        valid, failed_rows = [], []
+        for row_number, row in enumerate(rows, start=2):
+            # Only the columns we accept; an empty cell means "not given".
+            row_data = {
+                column: row.get(column) or None for column in self.IMPORTABLE_COLUMNS
+            }
+            serializer = BookImportRowSerializer(data=row_data)
+            if serializer.is_valid():
+                valid.append((row_number, serializer.validated_data))
+            else:
+                failed_rows.append({"row": row_number, "errors": serializer.errors})
+        return valid, failed_rows
+
+    @staticmethod
+    def _find_duplicates(valid, duplicate_rows):
+        """
+        Step 2: drop the rows that are already in the catalog or appear
+        earlier in the file (rules in the class docstring), adding them
+        to `duplicate_rows`. Returns the data of the rows to create.
+
+        Two queries for the whole file: which of its ISBNs exist, and
+        which books have one of its titles (compared in lower case, then
+        matched on title + authors here in Python).
+        """
+        isbn_13s = {data["isbn_13"] for _, data in valid if data.get("isbn_13")}
+        isbn_10s = {data["isbn_10"] for _, data in valid if data.get("isbn_10")}
+        seen_13, seen_10 = set(), set()
+        if isbn_13s or isbn_10s:
+            for isbn_13, isbn_10 in Book.objects.filter(
+                Q(isbn_13__in=isbn_13s) | Q(isbn_10__in=isbn_10s)
+            ).values_list("isbn_13", "isbn_10"):
+                seen_13.add(isbn_13)
+                seen_10.add(isbn_10)
+
+        titles = {
+            data["title"].lower()
+            for _, data in valid
+            if not data.get("isbn_13") and not data.get("isbn_10")
+        }
+        seen_keys = set()
+        if titles:
+            existing = (
+                Book.objects.annotate(title_lower=Lower("title"))
+                .filter(title_lower__in=titles)
+                .values_list("title", "authors")
+            )
+            seen_keys = {_title_author_key(title, authors) for title, authors in existing}
+
+        new_books = []
+        for row_number, data in valid:
+            isbn_13, isbn_10 = data.get("isbn_13"), data.get("isbn_10")
+            key = _title_author_key(data["title"], data["authors"])
+            if isbn_13 or isbn_10:
+                if (isbn_13 and isbn_13 in seen_13) or (isbn_10 and isbn_10 in seen_10):
+                    duplicate_rows.append({"row": row_number, "reason": "A book with this ISBN is already in the catalog or earlier in the file."})
+                    continue
+                seen_13.add(isbn_13)
+                seen_10.add(isbn_10)
+            else:
+                if key in seen_keys:
+                    duplicate_rows.append({"row": row_number, "reason": "A book with this title and author is already in the catalog or earlier in the file."})
+                    continue
+            # Remember every new book's title + authors, so a later row
+            # WITHOUT an ISBN for the same book counts as a duplicate.
+            seen_keys.add(key)
+            new_books.append(data)
+        return new_books
+
+    @staticmethod
+    def _save(new_books):
+        """
+        Step 3: one bulk_create for every new book, in one transaction,
+        so either all of them are saved or none. If the unique index on
+        an ISBN refuses the INSERT (another request saved that ISBN a
+        moment ago), the transaction is undone and post() checks again.
+        """
+        if not new_books:
+            return []
+        books = [Book(book_id=uuid.uuid4(), **data) for data in new_books]
+        try:
+            with transaction.atomic():
+                Book.objects.bulk_create(books)
+        except IntegrityError as exc:
+            if isbn_conflict_error(exc):
+                raise _IsbnTaken() from exc
+            raise
+        return books
 
 
 class BookBulkUpdateView(APIView):
@@ -371,7 +542,9 @@ class BookBulkUpdateView(APIView):
         }
 
     Applies the SAME genre and/or publication_year to MULTIPLE books at
-    once, identified by an explicit list of book_ids.
+    once, identified by an explicit list of book_ids (admins only). At
+    most 1,000 ids; the year must be in the same range as for one book
+    (BookBulkUpdateSerializer).
 
     WHY .update() INSTEAD OF LOOPING + .save() PER BOOK:
         Book.objects.filter(...).update(**fields) issues ONE SQL UPDATE
