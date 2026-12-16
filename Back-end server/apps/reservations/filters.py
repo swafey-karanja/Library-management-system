@@ -15,9 +15,16 @@ class ReservationFilter(django_filters.FilterSet):
     """
     status = django_filters.ChoiceFilter(field_name='status', choices=Reservation.STATUS_CHOICES)
 
-    book = django_filters.UUIDFilter(field_name='book__id')
-    book_copy = django_filters.UUIDFilter(field_name='book_copy__id')
-    member = django_filters.UUIDFilter(field_name='member__id')
+    # Filter on the foreign-key COLUMNS (book_id, book_copy_id, member_id)
+    # rather than "book__id" etc. "book__id" asks Django to follow the
+    # relation to Book and read a field called `id` there, but Book's
+    # primary key is called `book_id` (and Member's is `member_id`), so
+    # Django raised FieldError and ?book= / ?member= answered 500.
+    # The column names work for every model, whatever its pk is called,
+    # and filter this table directly without a JOIN.
+    book = django_filters.UUIDFilter(field_name='book_id')
+    book_copy = django_filters.UUIDFilter(field_name='book_copy_id')
+    member = django_filters.UUIDFilter(field_name='member_id')
 
     reserved_after = django_filters.DateTimeFilter(field_name='reserved_at', lookup_expr='gte')
     reserved_before = django_filters.DateTimeFilter(field_name='reserved_at', lookup_expr='lte')

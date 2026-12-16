@@ -30,11 +30,12 @@ class ReservationCreateSerializer(serializers.ModelSerializer):
     POST /api/reservations/
 
     Only `book` and `member` are client-supplied. `library` is injected
-    by the view from the requesting staff member's OWN library (see
-    ReservationListCreateView.perform_create) — never trusted from the
-    request body, so a staff user can't place a reservation against
-    another library's stock. Every reservation starts 'waiting', with
-    no copy assigned — identical for every request, server-controlled.
+    by the view: it is the MEMBER's library, after the view has checked
+    that a librarian's member belongs to their own library and that the
+    member and library are active (see
+    ReservationListCreateView.perform_create). It is never trusted from
+    the request body, so a staff user can't place a reservation against
+    another library's stock.
     """
 
     class Meta:
