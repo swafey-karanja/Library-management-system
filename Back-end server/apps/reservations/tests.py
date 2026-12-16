@@ -30,10 +30,10 @@ from apps.reservations.models import Reservation
 from apps.reservations.views import ReservationCancelView
 
 NOTIFY = [
-    "apps.reservations.notifications.send_reservation_cancelled_email.delay",
-    "apps.reservations.notifications.send_reservation_expired_email.delay",
-    "apps.reservations.notifications.send_reservation_ready_email.delay",
-    "apps.borrow_transactions.notifications.send_checkout_email.delay",
+    "apps.notifications.tasks.deliver_outbox_email.delay",
+    "apps.notifications.tasks.deliver_outbox_email.delay",
+    "apps.notifications.tasks.deliver_outbox_email.delay",
+    "apps.notifications.tasks.deliver_outbox_email.delay",
 ]
 
 
@@ -211,3 +211,234 @@ class BookCopyEditDoesNotUndoStatusTests(TestCase):
         foreign = make_copy(other, make_book(), status=BookCopy.STATUS_AVAILABLE)
         response = _call(self.view, "patch", self.librarian, {"shelf_location": "X"}, pk=foreign.pk)
         self.assertEqual(response.status_code, 404)
+
+
+class HealStrandedReservationTests(TestCase):
+    """
+    heal_stranded_reservations(): the periodic "try again" for a fulfilment
+    that failed after a commit. On the real database the job may also heal
+    REAL stuck reservations inside the test; that is rolled back, so the
+    assertions only look at this test's own rows.
+    """
+
+    def setUp(self):
+        self.library = make_library()
+        self.book = make_book()
+        self.member = make_member(self.library)
+        for name in NOTIFY:
+            patcher = mock.patch(name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_return_whose_fulfilment_failed_is_healed(self):
+        """
+        The real way it gets stuck: the member's reservation commits just
+        after the return looked for waiters (so the return shelves the
+        copy), and the return's after-commit fulfil_waiting() then fails.
+        """
+        from apps.borrow_transactions.tests import make_loan
+        from apps.borrow_transactions.views import BorrowReturnView
+        from apps.reservations import services
+        librarian = make_librarian(self.library)
+        loan = make_loan(make_copy(self.library, self.book), make_member(self.library))
+
+        with mock.patch("apps.notifications.tasks.deliver_outbox_email.delay"), \
+             self.captureOnCommitCallbacks(execute=False) as after_commit:
+            response = _call(BorrowReturnView, "post", librarian, {}, pk=loan.pk)
+        self.assertEqual(response.status_code, 200)
+        waiter = make_waiting_reservation(self.library, self.book, self.member)   # "committed meanwhile"
+
+        # The return's after-commit work runs, and fulfil_waiting fails
+        # (robust=True would only log this in production).
+        with mock.patch.object(services, "fulfil_waiting", side_effect=RuntimeError("database hiccup")), \
+             mock.patch("apps.notifications.tasks.deliver_outbox_email.delay"):
+            for callback in after_commit:
+                try:
+                    callback()
+                except RuntimeError:
+                    pass
+
+        loan.book_copy.refresh_from_db(); waiter.refresh_from_db()
+        self.assertEqual(waiter.status, Reservation.STATUS_WAITING)              # stuck...
+        self.assertEqual(loan.book_copy.status, BookCopy.STATUS_AVAILABLE)       # ...next to a free copy
+        self.assertIn((self.library.pk, self.book.pk), services.find_stranded_pairs())
+
+        tasks.heal_stranded_reservations()
+        waiter.refresh_from_db(); loan.book_copy.refresh_from_db()
+        self.assertEqual((waiter.status, waiter.book_copy_id), (Reservation.STATUS_RESERVED, loan.book_copy.pk))
+        self.assertEqual(loan.book_copy.status, BookCopy.STATUS_RESERVED)
+        self.assertNotIn((self.library.pk, self.book.pk), services.find_stranded_pairs())
+
+    def test_stuck_pair_is_healed_oldest_first(self):
+        old = make_waiting_reservation(self.library, self.book, self.member, minutes_ago=60)
+        new = make_waiting_reservation(self.library, self.book, make_member(self.library), minutes_ago=5)
+        copy = make_copy(self.library, self.book, status=BookCopy.STATUS_AVAILABLE)
+        tasks.heal_stranded_reservations()
+        old.refresh_from_db(); new.refresh_from_db(); copy.refresh_from_db()
+        self.assertEqual((old.status, old.book_copy_id), (Reservation.STATUS_RESERVED, copy.pk))
+        self.assertEqual(new.status, Reservation.STATUS_WAITING)      # one copy, one reservation
+        inv = Inventory.objects.get(library=self.library, book=self.book)
+        self.assertEqual((inv.available_copies, inv.reserved_copies), (0, 1))
+
+    def test_a_copy_in_another_library_is_not_a_match(self):
+        from apps.reservations.services import find_stranded_pairs
+        waiter = make_waiting_reservation(self.library, self.book, self.member)
+        make_copy(make_library(), self.book, status=BookCopy.STATUS_AVAILABLE)
+        self.assertNotIn((self.library.pk, self.book.pk), find_stranded_pairs())
+        tasks.heal_stranded_reservations()
+        waiter.refresh_from_db()
+        self.assertEqual(waiter.status, Reservation.STATUS_WAITING)
+
+    def test_one_failing_title_does_not_stop_the_others(self):
+        from apps.reservations import services
+        book2 = make_book()
+        first = make_waiting_reservation(self.library, self.book, self.member)
+        second = make_waiting_reservation(self.library, book2, make_member(self.library))
+        make_copy(self.library, self.book, status=BookCopy.STATUS_AVAILABLE)
+        make_copy(self.library, book2, status=BookCopy.STATUS_AVAILABLE)
+        real = services.fulfil_waiting
+
+        def flaky(library_id, book_id):
+            if book_id == self.book.pk:
+                raise RuntimeError("this title fails")
+            return real(library_id, book_id)
+
+        with mock.patch.object(tasks, "fulfil_waiting", side_effect=flaky):
+            tasks.heal_stranded_reservations()
+        first.refresh_from_db(); second.refresh_from_db()
+        self.assertEqual(first.status, Reservation.STATUS_WAITING)     # retried on the next run
+        self.assertEqual(second.status, Reservation.STATUS_RESERVED)
+
+    def test_the_check_is_one_query_when_nothing_is_stuck(self):
+        from apps.reservations.services import find_stranded_pairs
+        with CaptureQueriesContext(connection) as ctx:
+            find_stranded_pairs()
+        self.assertEqual(len(ctx.captured_queries), 1)
+        self.assertIn("EXISTS", ctx.captured_queries[0]["sql"])
+
+
+# ---------------------------------------------------------------------------
+# GET /api/reservations/?book= / ?member= / ?book_copy=
+# ---------------------------------------------------------------------------
+from apps.borrow_transactions.tests import make_admin  # noqa: E402
+from apps.reservations.views import (  # noqa: E402
+    ReservationListCreateView, MEMBER_INACTIVE_MESSAGE, MEMBER_NOT_FOUND,
+)
+from apps.libraries.models import LIBRARY_INACTIVE_MESSAGE  # noqa: E402
+
+
+def _list(user, **params):
+    """GET the reservations list as `user` with query parameters."""
+    request = APIRequestFactory().get("/unused/", params)
+    force_authenticate(request, user=user)
+    return ReservationListCreateView.as_view()(request)
+
+
+class ReservationListFilterTests(_Base):
+    """
+    ?book= and ?member= used to answer 500: the filters looked up
+    "book__id" / "member__id", but those models' primary keys are named
+    book_id / member_id. These tests fail on the old code with FieldError.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.other_book = make_book()
+        make_copy(self.library, self.other_book, status=BookCopy.STATUS_BORROWED)
+        self.other_member = make_member(self.library)
+        self.other = make_waiting_reservation(self.library, self.other_book, self.other_member)
+
+    def ids(self, response):
+        self.assertEqual(response.status_code, 200)
+        return {row["id"] for row in response.data["results"]}
+
+    def test_filter_by_book(self):
+        self.assertEqual(self.ids(_list(self.librarian, book=str(self.book.pk))), {str(self.hold.pk)})
+
+    def test_filter_by_member(self):
+        self.assertEqual(self.ids(_list(self.librarian, member=str(self.other_member.pk))), {str(self.other.pk)})
+
+    def test_filter_by_book_copy(self):
+        self.assertEqual(self.ids(_list(self.librarian, book_copy=str(self.copy.pk))), {str(self.hold.pk)})
+
+    def test_filters_combine(self):
+        self.assertEqual(self.ids(_list(self.librarian, book=str(self.book.pk), member=str(self.other_member.pk))), set())
+
+    def test_filter_needs_no_join(self):
+        # The filter is on this table's own column, not through books/members.
+        with CaptureQueriesContext(connection) as ctx:
+            _list(self.librarian, book=str(self.book.pk))
+        count_sql = next(q for q in _sql(ctx) if "COUNT(" in q and 'FROM "reservations"' in q)
+        self.assertIn('"reservations"."book_id" =', count_sql)
+        self.assertNotIn('"books"', count_sql)
+
+    def test_not_a_uuid_is_a_400(self):
+        self.assertEqual(_list(self.librarian, book="not-an-id").status_code, 400)
+
+
+# ---------------------------------------------------------------------------
+# POST /api/reservations/: who the reservation may be for
+# ---------------------------------------------------------------------------
+class ReservationCreateMemberRuleTests(_Base):
+    """
+    The member used to be any member in the database: a librarian could
+    reserve for another library's member, and inactive members could
+    reserve. The reservation must also be filed in the member's library.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.new_book = make_book()
+        make_copy(self.library, self.new_book, status=BookCopy.STATUS_AVAILABLE)
+
+    def create(self, user, member, book=None):
+        return _call(ReservationListCreateView, "post", user,
+                     {"book": str((book or self.new_book).pk), "member": str(member.pk)})
+
+    def test_own_active_member_is_created(self):
+        member = make_member(self.library)
+        response = self.create(self.librarian, member)
+        self.assertEqual(response.status_code, 201)
+        reservation = Reservation.objects.get(pk=response.data["id"])
+        self.assertEqual(reservation.library_id, self.library.pk)
+        self.assertEqual(reservation.status, Reservation.STATUS_RESERVED)
+
+    def test_member_of_another_library_is_refused_like_an_unknown_id(self):
+        other = make_library()
+        foreign = make_member(other)
+        before = Reservation.objects.count()
+        response = self.create(self.librarian, foreign)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data, {"member": [MEMBER_NOT_FOUND]})
+        self.assertEqual(Reservation.objects.count(), before)
+
+    def test_inactive_member_is_a_409(self):
+        member = make_member(self.library, status="inactive")
+        before = Reservation.objects.count()
+        response = self.create(self.librarian, member)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["detail"], MEMBER_INACTIVE_MESSAGE)
+        self.assertEqual(Reservation.objects.count(), before)
+
+    def test_inactive_library_is_a_409(self):
+        member = make_member(self.library)
+        self.library.status = "inactive"
+        self.library.save(update_fields=["status"])
+        admin = make_admin(make_library())   # a librarian of an inactive library can't log in anyway
+        response = self.create(admin, member)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["detail"], LIBRARY_INACTIVE_MESSAGE)
+
+    def test_admin_reservation_is_filed_in_the_members_library(self):
+        admin = make_admin(make_library())
+        member = make_member(self.library)
+        response = self.create(admin, member)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(Reservation.objects.get(pk=response.data["id"]).library_id, self.library.pk)
+
+    def test_admin_still_needs_the_book_in_the_members_library(self):
+        admin = make_admin(make_library())
+        member = make_member(self.library)
+        response = self.create(admin, member, book=make_book())
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("book", response.data)

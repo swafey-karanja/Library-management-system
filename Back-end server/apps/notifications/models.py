@@ -22,10 +22,12 @@ just with different meaning for `sent_for_date`:
     this means a due_soon reminder can only ever be logged once per
     transaction, period - which is exactly the "send this once"
     behavior we want.
-  - overdue: sent_for_date is TODAY's date at scan time. Since "today"
-    changes every day, this allows exactly one overdue reminder per
-    transaction PER DAY, which is exactly the "send this once daily,
-    for as long as it stays overdue" behavior we want.
+  - overdue: sent_for_date is the date the loan reached its current
+    reminder STEP (due date + 1, 3 or 7 days, then every 7 days - see
+    overdue_reminder_step in tasks.py). Each step has one date, so each
+    step can be logged, and therefore emailed, only once.
+    (Before 2026-12-16 it was "today", which meant one email per day for
+    as long as the loan stayed overdue. Old rows keep that meaning.)
 The unique constraint below enforces this at the database level too,
 not just in application logic - so even if two scan runs somehow
 overlapped, only one of them could successfully log a given entry
@@ -35,6 +37,7 @@ for that row).
 import uuid
 
 from django.db import models
+from django.utils import timezone
 
 
 class NotificationLog(models.Model):
@@ -52,12 +55,17 @@ class NotificationLog(models.Model):
 
     # CHANGED: null=True, blank=True — a row now logs EITHER a
     # borrow_transaction reminder OR a reservation reminder, never both.
-    borrow_transaction_id = models.UUIDField(db_index=True, null=True, blank=True)
+    #
+    # No db_index=True on this field or on reservation_id: the unique
+    # constraints below start with these columns, so Postgres already
+    # uses them to look a loan/reservation up (migration 0003 dropped the
+    # extra indexes; see sql/notification_log_indexes.sql).
+    borrow_transaction_id = models.UUIDField(null=True, blank=True)
 
     # NEW — same "plain UUIDField, not a real FK" reasoning as
     # borrow_transaction_id: keeps this app decoupled from importing
     # reservations models at load time.
-    reservation_id = models.UUIDField(db_index=True, null=True, blank=True)
+    reservation_id = models.UUIDField(null=True, blank=True)
 
     notification_type = models.CharField(max_length=30, choices=TYPE_CHOICES)
     sent_for_date = models.DateField()
@@ -83,19 +91,65 @@ class NotificationLog(models.Model):
                 condition=models.Q(reservation_id__isnull=False),
             ),
         ]
-        indexes = [
-            models.Index(
-                fields=["borrow_transaction_id", "notification_type", "sent_for_date"],
-                name="idx_notification_dedup_lookup",
-            ),
-            models.Index(
-                fields=["reservation_id", "notification_type", "sent_for_date"],
-                name="idx_notif_reservation_dedup",
-            ),
-        ]
         verbose_name = "Notification Log Entry"
         verbose_name_plural = "Notification Log Entries"
 
     def __str__(self):
         target = self.borrow_transaction_id or self.reservation_id
         return f"{self.notification_type} for {target} on {self.sent_for_date}"
+
+class EmailOutbox(models.Model):
+    """
+    One row per member email that has to go out (checkout, return, loan
+    update, and the four reservation emails). Saved IN THE SAME DATABASE
+    TRANSACTION as the change the email is about, so "the loan was saved"
+    and "its email is remembered" can never come apart.
+
+    WHY THIS TABLE EXISTS
+    ---------------------
+    Before, the email was handed to Redis (the Celery queue) only after
+    the commit, and if Redis was down at that moment the email was lost
+    for good: the error was logged and nothing remembered it. Now the row
+    is the memory. A delivery job marks it sent; until then, the
+    every-minute job (requeue_unsent_emails in outbox.py) keeps handing
+    it to the queue again. See apps/notifications/outbox.py for the flow.
+
+    Like notification_log this table is managed by Django (migration 0004);
+    its SQL is also written down in sql/email_outbox.sql.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    # Which email task to run, by its function name in tasks.py (only the
+    # names in outbox.OUTBOX_TASKS are accepted), and the JSON arguments
+    # it is called with - the same ids/strings the task always took.
+    task_name = models.CharField(max_length=60)
+    args = models.JSONField(default=list)
+
+    created_at = models.DateTimeField(default=timezone.now)
+    # Last time it was handed to the queue. NULL = never (the hand-over
+    # after the commit failed, e.g. Redis was down).
+    queued_at = models.DateTimeField(null=True, blank=True)
+    # Set by the delivery job once the email went out. NULL = still owed.
+    sent_at = models.DateTimeField(null=True, blank=True)
+    # Failed delivery attempts so far, and the last error, for the admin
+    # page. After outbox.MAX_ATTEMPTS failures the row is left alone.
+    attempts = models.IntegerField(default=0)
+    last_error = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "email_outbox"
+        indexes = [
+            # The every-minute job only ever looks at UNSENT rows. A
+            # partial index holds just those (normally a handful), so the
+            # lookup stays instant however many sent rows pile up.
+            models.Index(
+                fields=["created_at"], name="idx_email_outbox_unsent",
+                condition=models.Q(sent_at__isnull=True),
+            ),
+        ]
+        verbose_name = "Email Outbox Entry"
+        verbose_name_plural = "Email Outbox"
+
+    def __str__(self):
+        state = "sent" if self.sent_at else f"unsent, {self.attempts} failed attempt(s)"
+        return f"{self.task_name} ({state})"

@@ -34,6 +34,11 @@ logger = logging.getLogger(__name__)
 @shared_task(name='inventory.reconcile_all_inventory')
 def reconcile_inventory():
     """Recomputes every inventory row. Returns a short summary string."""
-    reconciled = reconcile_all_inventory()
-    logger.info('reconcile_all_inventory: %s (library, book) pair(s) reconciled', reconciled)
-    return f'Reconciled {reconciled} inventory row(s).'
+    reconciled, failed = reconcile_all_inventory()
+    if failed:
+        # Each failure was already logged with its details; this line makes
+        # the night's result easy to spot in the worker log.
+        logger.error('reconcile_all_inventory: %s pair(s) reconciled, %s FAILED', reconciled, failed)
+    else:
+        logger.info('reconcile_all_inventory: %s (library, book) pair(s) reconciled', reconciled)
+    return f'Reconciled {reconciled} inventory row(s), {failed} failed.'

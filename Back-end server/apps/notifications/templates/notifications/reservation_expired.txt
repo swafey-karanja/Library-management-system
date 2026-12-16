@@ -1,8 +1,9 @@
-Dear {{ member.name }},
+{% autoescape off %}{# Plain text, not HTML: Django escapes every template as HTML by default, which would turn "&" into "&amp;" here. #}Dear {{ member.name }},
 
 Your reservation for {{ book_title }} has expired because the reservation hold period has ended.
 
 The reserved copy has now been released and is available for other members.
 
 Kind regards,
-Library Team
+{{ library.name|default:"Your library" }}
+{% endautoescape %}

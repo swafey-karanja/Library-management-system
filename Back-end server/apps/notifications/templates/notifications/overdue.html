@@ -24,16 +24,16 @@
       <tr style="border-bottom: 1px solid #eee;">
         <td>{{ book.title }}</td>
         <td>{{ book.barcode }}</td>
-        <td>{{ book.due_date|date:"d F Y, g:i A" }}</td>
+        <td>{{ book.due_date|date:"d F Y, g:i A T" }}</td>
         <td>{{ book.days_overdue }}</td>
-        <td>{{ book.fine_amount }}</td>
+        <td>{{ currency }} {{ book.fine_amount|floatformat:"2g" }}</td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
 
-  <p style="margin-top: 16px;"><strong>Total fines accrued: {{ total_fines }}</strong></p>
+  <p style="margin-top: 16px;"><strong>Total fines accrued: {{ currency }} {{ total_fines|floatformat:"2g" }}</strong></p>
   <p>Please return your book(s) as soon as possible to avoid further charges.</p>
-  <p>Thanks,<br>Your Library</p>
+  <p>Kind regards,<br>{{ library.name|default:"Your library" }}</p>
 </body>
 </html>

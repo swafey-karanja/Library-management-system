@@ -978,8 +978,8 @@ class StrandedReservationTests(TestCase):
         from apps.reservations import services
         copy = make_copy(self.library, self.book, status=BookCopy.STATUS_AVAILABLE)
         with mock.patch.object(services, "claim_available_copy", return_value=None), \
-             mock.patch("apps.reservations.notifications.send_reservation_created_email.delay"), \
-             mock.patch("apps.reservations.notifications.send_reservation_ready_email.delay"), \
+             mock.patch("apps.notifications.tasks.deliver_outbox_email.delay"), \
+             mock.patch("apps.notifications.tasks.deliver_outbox_email.delay"), \
              self.captureOnCommitCallbacks(execute=True):
             reservation = services.create_reservation(self.library, self.book, self.member)
         reservation.refresh_from_db(); copy.refresh_from_db()
@@ -991,13 +991,13 @@ class StrandedReservationTests(TestCase):
         from unittest import mock
         librarian = make_librarian(self.library)
         loan = make_loan(make_copy(self.library, self.book), self.member)
-        with mock.patch("apps.borrow_transactions.notifications.send_return_email.delay"), \
+        with mock.patch("apps.notifications.tasks.deliver_outbox_email.delay"), \
              self.captureOnCommitCallbacks(execute=False) as callbacks:
             _call(BorrowReturnView, "post", librarian, {}, pk=loan.pk)
         # A reservation that "committed meanwhile":
         waiter = make_waiting_reservation(self.library, self.book, make_member(self.library))
-        with mock.patch("apps.reservations.notifications.send_reservation_ready_email.delay"), \
-             mock.patch("apps.borrow_transactions.notifications.send_return_email.delay"):
+        with mock.patch("apps.notifications.tasks.deliver_outbox_email.delay"), \
+             mock.patch("apps.notifications.tasks.deliver_outbox_email.delay"):
             for cb in callbacks:
                 cb()
         waiter.refresh_from_db()
@@ -1264,7 +1264,10 @@ class NightlyFineRefreshTests(TestCase):
         loan = _late_loan(self.library, self.book, self.member, days_late=6)
         with mock.patch.object(tasks, "_send_email") as send:
             tasks.send_overdue_reminders()
-        books = send.call_args.kwargs["context"]["books"]
+        # Only this member's email: on the real database the job also
+        # "emails" real overdue members (into the mock).
+        mine = [c for c in send.call_args_list if c.kwargs["to_email"] == self.member.email]
+        books = mine[0].kwargs["context"]["books"]
         self.assertEqual(books[0]["fine_amount"], Decimal("3.00"))
         loan.refresh_from_db()
         self.assertEqual((loan.fine_amount, loan.status), (Decimal("3.00"), "overdue"))
@@ -1276,9 +1279,11 @@ class NightlyFineRefreshTests(TestCase):
 
 class BrokerOutageTests(TestCase):
     """
-    .delay() raising after the commit is logged, not raised. (Django's test helper
-    logs to "django.test"; in production the same error goes to
-    "django.db.backends.base".)
+    Redis down after the commit: the action still succeeds (the hand-over
+    error is logged, not raised), AND the email is not lost: its
+    email_outbox row stays unsent for the every-minute job to send later.
+    (Django's test helper logs to "django.test"; in production the same
+    error goes to "django.db.backends.base".)
     """
 
     def setUp(self):
@@ -1287,34 +1292,45 @@ class BrokerOutageTests(TestCase):
         self.member = make_member(self.library)
         self.book = make_book()
 
-    def outage(self, task_path):
+    def outage(self):
         from unittest import mock
-        return mock.patch(task_path, side_effect=ConnectionRefusedError("broker is down"))
+        return mock.patch("apps.notifications.tasks.deliver_outbox_email.delay",
+                          side_effect=ConnectionRefusedError("broker is down"))
+
+    def assert_email_owed(self, task_name, first_arg):
+        from apps.notifications.models import EmailOutbox
+        row = EmailOutbox.objects.get(task_name=task_name, args__0=first_arg)
+        self.assertIsNone(row.sent_at)
+        self.assertIsNone(row.queued_at)      # never reached the queue -> retried first
 
     def test_checkout_survives_a_broker_outage(self):
         copy = make_copy(self.library, self.book, status=BookCopy.STATUS_AVAILABLE)
-        with self.outage("apps.borrow_transactions.notifications.send_checkout_email.delay"), \
+        with self.outage(), \
              self.assertLogs("django.test", level="ERROR"), \
              self.captureOnCommitCallbacks(execute=True):
             response = _call(BorrowCheckoutView, "post", self.librarian,
                              {"book_copy": str(copy.pk), "member": str(self.member.pk)})
         self.assertEqual(response.status_code, 201)
-        self.assertTrue(BorrowTransaction.objects.filter(book_copy=copy).exists())
+        loan = BorrowTransaction.objects.get(book_copy=copy)
+        self.assert_email_owed("send_checkout_email", [str(loan.pk)])
 
     def test_return_survives_a_broker_outage(self):
         loan = make_loan(make_copy(self.library, self.book), self.member)
-        with self.outage("apps.borrow_transactions.notifications.send_return_email.delay"), \
+        with self.outage(), \
              self.assertLogs("django.test", level="ERROR"), \
              self.captureOnCommitCallbacks(execute=True):
             response = _call(BorrowReturnView, "post", self.librarian, {}, pk=loan.pk)
         self.assertEqual(response.status_code, 200)
+        self.assert_email_owed("send_return_email", [str(loan.pk)])
 
     def test_update_email_survives_a_broker_outage(self):
         from apps.borrow_transactions.notifications import notify_update
-        with self.outage("apps.borrow_transactions.notifications.send_update_email.delay"), \
+        loan_id = uuid.uuid4()
+        with self.outage(), \
              self.assertLogs("django.test", level="ERROR"), \
              self.captureOnCommitCallbacks(execute=True):
-            notify_update(uuid.uuid4(), {"status": "active"}, {"status": "lost"})
+            notify_update(loan_id, {"status": "active"}, {"status": "lost"})
+        self.assert_email_owed("send_update_email", str(loan_id))
 
     def test_reservation_emails_survive_a_broker_outage(self):
         from apps.reservations import notifications as rn
@@ -1324,10 +1340,12 @@ class BrokerOutageTests(TestCase):
             (rn.notify_reservation_ready, "send_reservation_ready_email"),
             (rn.notify_reservation_expired, "send_reservation_expired_email"),
         ):
-            with self.outage(f"apps.reservations.notifications.{task}.delay"), \
+            reservation_id = uuid.uuid4()
+            with self.outage(), \
                  self.assertLogs("django.test", level="ERROR"), \
                  self.captureOnCommitCallbacks(execute=True):
-                fn(uuid.uuid4())
+                fn(reservation_id)
+            self.assert_email_owed(task, str(reservation_id))
 
 # ---------------------------------------------------------------------------
 # R1 — one open loan per copy, enforced by the database

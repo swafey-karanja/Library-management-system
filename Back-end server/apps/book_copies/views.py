@@ -71,7 +71,7 @@ from .serializers import (
 from .filters import BookCopyFilter
 from core.exports import ExportViewMixin
 from .services import initial_status_error, manual_status_error
-# sync_inventory_pairs, NOT sync_inventory_many / sync_inventory_for_copy:
+# sync_inventory_pairs, NOT sync_inventory / sync_inventory_for_copy:
 # every view here syncs AFTER its own transaction has committed. At that
 # point the copies are saved for good, so a failed sync must not turn the
 # request into a 500 (the client would think nothing was saved and retry,

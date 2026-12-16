@@ -1,11 +1,12 @@
-Hi {{ member.name }},
+{% autoescape off %}{# Plain text, not HTML: Django escapes every template as HTML by default, which would turn "&" into "&amp;" here. #}Hi {{ member.name }},
 
 {% if books|length == 1 %}The following book is due soon:{% else %}The following {{ books|length }} books are due soon:{% endif %}
 {% for book in books %}
 - {{ book.title }} (barcode: {{ book.barcode }})
-  Due: {{ book.due_date|date:"d F Y, g:i A" }}
+  Due: {{ book.due_date|date:"d F Y, g:i A T" }}
 {% endfor %}
 Please return your book(s) by the due date to avoid a late fine.
 
-Thanks,
-Your Library
+Kind regards,
+{{ library.name|default:"Your library" }}
+{% endautoescape %}

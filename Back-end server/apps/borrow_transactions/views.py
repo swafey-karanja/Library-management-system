@@ -51,7 +51,7 @@ from .serializers import (
 from .notifications import notify_checkout, notify_return, notify_update, NOTIFIABLE_FIELDS
 from apps.reservations.models import Reservation
 from apps.reservations.services import assign_or_release_book_copy
-from apps.inventory.services import sync_inventory_many, sync_inventory_pairs
+from apps.inventory.services import sync_inventory_pairs
 from apps.book_copies.services import set_copy_status
 from rest_framework.exceptions import APIException, NotFound                       # next to the other rest_framework imports
 from .corrections import COPY_RELEASE, CorrectionError, check_returned_at, plan_correction   # next to `from .models import BorrowTransaction`

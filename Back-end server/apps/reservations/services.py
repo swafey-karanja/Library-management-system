@@ -170,6 +170,37 @@ def fulfil_waiting(library_id, book_id):
         logger.exception("inventory sync failed after fulfil_waiting for %s/%s", library_id, book_id)
     return len(waiting)
 
+def find_stranded_pairs():
+    """
+    Returns [(library_id, book_id), ...] for every title that has, in the
+    SAME library, at least one 'waiting' reservation AND at least one
+    copy sitting 'available'. That combination should never last: those
+    copies belong to the people waiting. See heal_stranded_reservations
+    (tasks.py) for how it can still happen.
+
+    ONE query: the DISTINCT list of waiting (library, book) pairs, kept
+    only where an available copy EXISTS. "Waiting" reservations are few
+    (members queueing for a title), so Postgres walks those and, for
+    each, looks up book_copies by (library, book, status) instead of
+    scanning the 500,000 copies.
+    """
+    from django.db.models import Exists, OuterRef
+    from apps.book_copies.models import BookCopy
+
+    available_copy = BookCopy.objects.filter(
+        library_id=OuterRef('library_id'),
+        book_id=OuterRef('book_id'),
+        status=BookCopy.STATUS_AVAILABLE,
+    )
+    return list(
+        Reservation.objects.filter(status=Reservation.STATUS_WAITING)
+        .filter(Exists(available_copy))
+        .order_by('library_id', 'book_id')      # same order every run
+        .values_list('library_id', 'book_id')
+        .distinct()
+    )
+
+
 def assign_or_release_book_copy(book_copy, sync=True):
     """
     Call this whenever a book_copy WOULD otherwise become available —

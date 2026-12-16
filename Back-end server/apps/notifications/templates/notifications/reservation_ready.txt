@@ -1,8 +1,9 @@
-Dear {{ member.name }},
+{% autoescape off %}{# Plain text, not HTML: Django escapes every template as HTML by default, which would turn "&" into "&amp;" here. #}Dear {{ member.name }},
 
 A copy of {{ book_title }} is now available and has been reserved for you.
 
 Kindly arrange to collect it before {{ reservation_expiry_date|date:"d F Y" }} to avoid the reservation expiring.
 
 Kind regards,
-Library Team
+{{ library.name|default:"Your library" }}
+{% endautoescape %}

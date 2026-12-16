@@ -209,6 +209,18 @@ AUTH_PASSWORD_VALIDATORS = [
 # ---------------------------------------------------------------------------
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"  # Store all datetimes in UTC; convert in the frontend
+
+# The time zone the libraries work in (decided 2026-12-16: Nairobi).
+# Used for what PEOPLE read and when scheduled jobs run, never for what is
+# stored: member emails show dates/times in this zone ("11:36 AM EAT"),
+# and Celery Beat's crontab hours below are read in it (07:00 = 7 AM in
+# Nairobi). TIME_ZONE above stays UTC so the database and the REST API
+# keep working in UTC exactly as before.
+LIBRARY_TIME_ZONE = os.environ.get("LIBRARY_TIME_ZONE", "Africa/Nairobi")
+
+# The currency member emails show amounts in (decided 2026-12-16: Kenyan
+# shillings). Display only: fine amounts are stored as plain numbers.
+LIBRARY_CURRENCY = os.environ.get("LIBRARY_CURRENCY", "KES")
 USE_I18N = True
 USE_TZ = True  # Makes Django timezone-aware — important for due dates & fines!
 
@@ -345,7 +357,9 @@ FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:3000")
 EMAIL_BACKEND = "anymail.backends.resend.EmailBackend"
 ANYMAIL = { "RESEND_API_KEY": os.environ.get("RESEND_API_KEY"), }
 
-CELERY_TIMEZONE = TIME_ZONE  # reuse whatever Django's TIME_ZONE already is
+# Beat reads every crontab() hour below in this zone. It used to be UTC,
+# which put the "07:00" overdue run at 10 AM in Nairobi.
+CELERY_TIMEZONE = LIBRARY_TIME_ZONE
 
 # ---------------------------------------------------------------------------
 # CELERY BROKER / RESULT BACKEND
@@ -391,6 +405,13 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'reservations.expire_reservations',  # matches name= above
         'schedule': crontab(minute='*/15'),
     },
+    # Self-heal: hands available copies to members left 'waiting' when a
+    # return's after-commit fulfilment failed (apps/reservations/tasks.py).
+    # Minutes 5, 20, 35, 50: between the expire job's runs.
+    'heal-stranded-reservations': {
+        'task': 'reservations.heal_stranded_reservations',
+        'schedule': crontab(minute='5,20,35,50'),
+    },
     'send-reservation-reminders-daily': {
         'task': 'apps.notifications.tasks.send_reservation_reminders',
         'schedule': crontab(hour=9, minute=0),
@@ -401,6 +422,22 @@ CELERY_BEAT_SCHEDULE = {
     # job recomputes every row from book_copies and repairs anything a
     # failed sync, or a cascade delete in Postgres, left wrong. 03:00 so
     # it runs while the libraries are quiet.
+    # Email outbox (apps/notifications/outbox.py): hands every member
+    # email that is still unsent (Redis was down after the commit, a
+    # worker crashed, Resend failed) to the queue again. Normally finds
+    # nothing; costs one indexed query.
+    'requeue-unsent-emails-every-minute': {
+        'task': 'notifications.requeue_unsent_emails',
+        'schedule': crontab(minute='*'),
+    },
+    # Deletes notification_log rows older than 90 days, so the table
+    # stops growing forever, and old email_outbox rows (sent: 30 days,
+    # given up: 90 days) (apps/notifications/tasks.py). 04:00, after the
+    # inventory job and before the 07:00 overdue run.
+    'delete-old-notification-logs-nightly': {
+        'task': 'notifications.delete_old_notification_logs',  # matches name= in the task
+        'schedule': crontab(hour=4, minute=0),
+    },
     'reconcile-inventory-nightly': {
         'task': 'inventory.reconcile_all_inventory',  # matches name= in apps/inventory/tasks.py
         'schedule': crontab(hour=3, minute=0),

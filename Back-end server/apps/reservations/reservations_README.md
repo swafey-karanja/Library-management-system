@@ -44,6 +44,11 @@ All endpoints use DRF's project-wide default permission, `IsAuthenticated` — t
   - For each one, in its own transaction: sets `Reservation.status = 'expired'`, then — only if the copy's status is still `reserved` (a defensive check, since a librarian could have manually marked it `lost`/`damaged` in the meantime) — sets `BookCopy.status = 'available'`
   - Each reservation is processed in its own atomic block, so one failure doesn't block or roll back the others; returns a short summary string as the task result
 
+- **`heal_stranded_reservations`** (Celery, registered name `reservations.heal_stranded_reservations`, every 15 minutes at :05, :20, :35, :50)
+  - Self-heal for "stuck" reservations: a member still `waiting` while a copy of the same title sits `available` in the same library. That happens when the after-commit `fulfil_waiting()` of a return, expired hold or new reservation fails (it is `robust=True`, so the failure is only logged).
+  - `services.find_stranded_pairs()` finds those titles in one query (waiting reservations that have an available copy with `EXISTS`), then the job calls `fulfil_waiting()` for each: oldest waiting reservation first, same locks as every other flow, "ready" email queued. One failing title is logged and retried next run.
+  - Logs a WARNING when it heals anything, since that means an earlier step failed. Measured: 15-50 ms when nothing is stuck (5,000 waiting reservations, 500,000 copies).
+
 ## Notes / Quirks
 
 - The list and create endpoints share a URL (`/`) but use different serializers, switched via `get_serializer_class()` based on HTTP method — `ReservationListSerializer` is fully read-only, `ReservationCreateSerializer` handles validation/creation.

@@ -1,4 +1,4 @@
-Hi {{ member.name }},
+{% autoescape off %}{# Plain text, not HTML: Django escapes every template as HTML by default, which would turn "&" into "&amp;" here. #}Hi {{ member.name }},
 
 An update was made to your loan of "{{ book_title }}" (barcode: {{ barcode }}):
 
@@ -7,5 +7,6 @@ The "{{ change.label }}" changed from "{{ change.old|default:"(none)" }}" to "{{
 {% endfor %}
 If you have any questions about this change, please contact your library.
 
-Thanks,
-Your Library
+Kind regards,
+{{ library.name|default:"Your library" }}
+{% endautoescape %}

@@ -107,8 +107,10 @@ class Inventory(models.Model):
         # replace idx_inventory_lookup (that index still exists in the DB
         # and speeds up lookups) -- it ADDS a uniqueness rule on top of it.
         # Since this model is managed=False, adding this here does NOT
-        # automatically create the constraint in the DB (see chat for the
-        # migration steps needed to actually apply it).
+        # create it in the database, and neither does migration 0002 (Django
+        # skips migrations for managed = False tables). The real rule is
+        # created by sql/inventory_unique.sql, as a unique INDEX with this
+        # same name; INSERT ... ON CONFLICT (library_id, book_id) needs it.
         constraints = [
             models.UniqueConstraint(
                 fields=["library", "book"],

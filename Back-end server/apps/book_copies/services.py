@@ -16,8 +16,9 @@ bulk-update / CSV import). Those don't fit this helper's shape:
     dedicated status change
   - the single-item update view goes through DRF's serializer.save(),
     not a direct attribute assignment
-Those views keep calling sync_inventory_many()/sync_inventory_for_copy()
-directly (see apps/inventory/services.py) instead.
+Those views sync the inventory themselves, after their transaction,
+with sync_inventory_pairs() / sync_inventory_batch() (see
+apps/inventory/services.py).
 """
 from apps.inventory.services import sync_inventory_for_copy
 
@@ -31,7 +32,7 @@ def set_copy_status(book_copy, new_status, sync=True):
 
     sync=False exists for exactly one situation: a caller looping
     over MULTIPLE, possibly different, copies that wants to dedupe
-    the inventory sync itself afterwards with sync_inventory_many()
+    the inventory sync itself afterwards with sync_inventory_pairs()
     instead of syncing once per copy (see BorrowBatchCheckoutView).
     Every other call site should leave sync=True (the default) and
     not have to think about it at all.

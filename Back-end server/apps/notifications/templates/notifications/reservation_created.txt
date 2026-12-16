@@ -1,8 +1,9 @@
-Dear {{ member.name }},
+{% autoescape off %}{# Plain text, not HTML: Django escapes every template as HTML by default, which would turn "&" into "&amp;" here. #}Dear {{ member.name }},
 
 Your reservation for {{ book_title }} has been successfully placed and is currently awaiting availability.
 
 We will notify you once the book is ready for collection.
 
 Kind regards,
-Library Team
+{{ library.name|default:"Your library" }}
+{% endautoescape %}

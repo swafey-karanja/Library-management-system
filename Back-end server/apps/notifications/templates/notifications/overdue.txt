@@ -1,15 +1,16 @@
-Hi {{ member.name }},
+{% autoescape off %}{# Plain text, not HTML: Django escapes every template as HTML by default, which would turn "&" into "&amp;" here. #}Hi {{ member.name }},
 
 {% if books|length == 1 %}The following book is overdue:{% else %}The following {{ books|length }} books are overdue:{% endif %}
 {% for book in books %}
 - {{ book.title }} (barcode: {{ book.barcode }})
-  Was due: {{ book.due_date|date:"d F Y, g:i A" }}
+  Was due: {{ book.due_date|date:"d F Y, g:i A T" }}
   Days overdue: {{ book.days_overdue }}
-  Fine so far: {{ book.fine_amount }}
+  Fine so far: {{ currency }} {{ book.fine_amount|floatformat:"2g" }}
 {% endfor %}
-Total fines accrued: {{ total_fines }}
+Total fines accrued: {{ currency }} {{ total_fines|floatformat:"2g" }}
 
 Please return your book(s) as soon as possible to avoid further charges.
 
-Thanks,
-Your Library
+Kind regards,
+{{ library.name|default:"Your library" }}
+{% endautoescape %}

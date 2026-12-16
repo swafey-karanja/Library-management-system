@@ -7,7 +7,7 @@ below - it never imports Celery or the task module directly. That
 keeps two concerns separate:
   - views.py:        WHEN a notification should fire, and what data
                       is available to build it from.
-  - this module:      HOW that gets scheduled (on_commit + .delay()),
+  - this module:      HOW that gets scheduled (the email outbox, see below),
                       and what "changed" means for update emails.
   - notifications/tasks.py: HOW the email itself gets rendered/sent.
 
@@ -15,21 +15,27 @@ If the notification strategy changes later (e.g. which fields trigger
 an update email, or swapping Celery for something else), this is the
 one file to touch - views.py doesn't change.
 """
-from django.db import transaction
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
-from apps.notifications.tasks import send_checkout_email, send_return_email, send_update_email
+from django.utils import timezone
+
+from apps.notifications.outbox import queue_email
+from apps.notifications.tasks import email_time_zone
 
 
-# WHY robust=True ON EVERY on_commit() BELOW
-# ------------------------------------------
-# .delay() hands the task to the Celery broker (Redis). If the broker is
-# down, .delay() raises. These callbacks run AFTER the database commit,
-# so the loan/return/update has already been saved; without robust=True
-# that exception would still bubble up and the client would get a 500
-# for an action that actually succeeded (and might retry it). With
-# robust=True Django logs the error and carries on. The email is lost,
-# not retried: that is an accepted trade-off for now.
+# HOW THESE EMAILS ARE SENT: THE OUTBOX
+# -------------------------------------
+# Each notify_* below calls queue_email() (apps/notifications/outbox.py).
+# That saves an email_outbox row INSIDE the view's transaction - so the
+# loan and "this member is owed an email" are committed together - and
+# hands the job to Celery (Redis) after the commit.
+#
+# Before, only the hand-over existed: if Redis was down at that moment
+# the error was logged (robust=True, so the librarian still saw success)
+# and the email was lost for good. Now the hand-over is still robust, but
+# the row stays "unsent" and the every-minute job requeue_unsent_emails
+# sends it once Redis is back.
 
 # Fields worth emailing a member about when a librarian corrects a
 # transaction via BorrowTransactionUpdateView / BorrowTransactionBulkUpdateView.
@@ -47,14 +53,14 @@ def notify_checkout(transaction_ids):
     """
     ids = [str(pk) for pk in transaction_ids]
     if ids:
-        transaction.on_commit(lambda: send_checkout_email.delay(ids), robust=True)
+        queue_email("send_checkout_email", ids)
 
 
 def notify_return(transaction_ids):
     """Same contract as notify_checkout - see its docstring."""
     ids = [str(pk) for pk in transaction_ids]
     if ids:
-        transaction.on_commit(lambda: send_return_email.delay(ids), robust=True)
+        queue_email("send_return_email", ids)
 
 
 def notify_update(transaction_id, before, after):
@@ -85,7 +91,10 @@ def notify_update(transaction_id, before, after):
         if value is None:
             return None
         if field in DATETIME_FIELDS and isinstance(value, datetime):
-            return value.strftime("%d %B %Y, %I:%M %p")
+            # Stored in UTC; members read Nairobi time (the same zone the
+            # email templates use, see email_time_zone()). %Z adds "EAT".
+            local = timezone.localtime(value, ZoneInfo(email_time_zone()))
+            return local.strftime("%d %B %Y, %I:%M %p %Z")
         return str(value)
 
     serializable_changes = {
@@ -96,7 +105,4 @@ def notify_update(transaction_id, before, after):
         for field, diff in changes.items()
     }
 
-    transaction.on_commit(
-        lambda: send_update_email.delay(str(transaction_id), serializable_changes),
-        robust=True,
-    )
+    queue_email("send_update_email", str(transaction_id), serializable_changes)

@@ -4,6 +4,6 @@
   <p>Dear {{ member.name }},</p>
   <p>Your reservation for <strong>{{ book_title }}</strong> has been successfully cancelled.</p>
   <p>If you still need the book, you are welcome to place a new reservation.</p>
-  <p>Kind regards,<br>Library Team</p>
+  <p>Kind regards,<br>{{ library.name|default:"Your library" }}</p>
 </body>
 </html>

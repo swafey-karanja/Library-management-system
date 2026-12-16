@@ -1,13 +1,14 @@
-Hi {{ member.name }},
+{% autoescape off %}{# Plain text, not HTML: Django escapes every template as HTML by default, which would turn "&" into "&amp;" here. #}Hi {{ member.name }},
 
 {% if books|length == 1 %}You've returned the following book:{% else %}You've returned the following {{ books|length }} books:{% endif %}
 {% for book in books %}
 - {{ book.title }} (barcode: {{ book.barcode }})
-  Returned: {{ book.returned_at|date:"d F Y, g:i A" }}
-  Fine: {{ book.fine_amount }}
+  Returned: {{ book.returned_at|date:"d F Y, g:i A T" }}
+  Fine: {{ currency }} {{ book.fine_amount|floatformat:"2g" }}
 {% endfor %}
 {% if total_fines > 0 %}
-Total fines from this return: {{ total_fines }}
+Total fines from this return: {{ currency }} {{ total_fines|floatformat:"2g" }}
 {% endif %}
-Thanks,
-Your Library
+Kind regards,
+{{ library.name|default:"Your library" }}
+{% endautoescape %}

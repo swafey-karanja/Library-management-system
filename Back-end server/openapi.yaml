@@ -1,0 +1,2788 @@
+openapi: 3.0.3
+info:
+  title: Library Management System API
+  version: "1.0.0"
+  description: |
+    REST API of the multi-tenant library system (Django + Django REST Framework).
+    Every library shares one central book catalogue; members, copies, loans,
+    reservations and inventory belong to one library each.
+
+    This file was written by hand from the views and serializers in
+    `Back-end server/apps/*`. When you change an endpoint, update this file too.
+
+    ## Logging in (authentication)
+    1. Call `POST /api/v1/users/login/` with your email and password.
+    2. Copy the `access` token from the answer.
+    3. In Swagger UI click **Authorize** and paste the token (without the word
+       `Bearer`; Swagger adds it). Every request then sends
+       `Authorization: Bearer <access>`.
+
+    The access token lasts 24 hours and the refresh token 7 days. Use
+    `POST /api/v1/auth/token/refresh/` to get a new pair. Changing or resetting a
+    password logs out every session of that account (old tokens get 401).
+
+    ## Who can do what (roles and library scoping)
+    * **admin**: sees and changes data in every library.
+    * **librarian**: sees and changes only the data of their own library.
+      A row from another library answers **404 Not Found** (not 403), so a
+      librarian can't even learn that the id exists.
+    * Accounts of an **inactive library** can't log in (admins excepted).
+    * Endpoints marked *Public* need no token.
+
+    ## Paging
+    List endpoints return one page at a time:
+    ```json
+    {"count": 123, "next": "http://.../?page=3", "previous": "http://.../?page=1", "results": [ ... ]}
+    ```
+    Use `?page=N`. Some lists also accept `?page_size=N` (stated on each one).
+    A page number past the end answers 404 `{"detail": "Invalid page."}`.
+
+    ## Searching, filtering and sorting
+    * `?search=` matches words in several fields (each word must match).
+    * `?ordering=field` sorts ascending, `?ordering=-field` descending.
+
+    ## Errors
+    * **400** validation error. Usually field name -> list of messages:
+      `{"email": ["This field is required."]}`. Errors not tied to one field go
+      under `non_field_errors` or `detail`. For endpoints that take an array,
+      the answer is an array with one error object per item (empty `{}` for
+      items that were fine).
+    * **401** no token, or an expired or revoked one:
+      `{"detail": "Authentication credentials were not provided."}`
+    * **403** logged in but not allowed: `{"detail": "Admin role required."}`
+    * **404** not found (or belongs to another library).
+    * **409** the request conflicts with the current state (copy not available,
+      loan limit reached, a concurrent change...): `{"detail": "..."}`
+    * **429** too many attempts (login, password reset, email links):
+      `{"detail": "Request was throttled. Expected available in 42 seconds."}`
+    * **503** the email queue (Celery/Redis) is down, so an email could not be queued.
+
+    ## Formats
+    Dates and times are ISO 8601 (`2026-12-16T13:00:00Z`). Money (`fine_amount`)
+    is a string with 2 decimals (`"12.50"`), in Kenyan shillings.
+
+    ## Not in this file
+    The Django admin site (`/admin/`) is an HTML site, not part of the API.
+    Emails (reminders, activation...) are sent by background jobs and have no endpoints.
+servers:
+  - url: http://localhost:8000
+    description: Local development server (python manage.py runserver)
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Auth
+    description: Logging in and out, tokens, password reset, account activation.
+  - name: Users
+    description: Staff accounts (admins and librarians).
+  - name: Libraries
+    description: The libraries (tenants) and their lending settings.
+  - name: Books
+    description: The shared book catalogue (title-level data used by every library).
+  - name: Members
+    description: Library members (borrowers). Each member belongs to one library forever.
+  - name: Book copies
+    description: Physical copies of a book held by one library, each with a barcode.
+  - name: Borrow transactions
+    description: Loans. Checking out, returning and correcting loans; fines.
+  - name: Reservations
+    description: Holds and waiting lists for a book in a library.
+  - name: Inventory
+    description: Per library and book counts of copies (kept up to date automatically).
+
+paths:
+  # ------------------------------------------------------------------ AUTH
+  /api/v1/users/login/:
+    post:
+      tags: [Auth]
+      summary: Log in and get tokens
+      description: |
+        *Public.* Checks email and password and returns an access token, a refresh
+        token and the user's profile. The email is not case sensitive.
+        Rate limited: 20 tries a minute per IP address and 10 a minute per email.
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Logged in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          description: Email or password missing.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: Email and password are required.}
+        '401':
+          description: Wrong email or password.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: Invalid credentials.}
+        '403':
+          description: The account is not active (inactive or suspended), or its library is inactive.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: This account is inactive. Contact your administrator.}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+
+  /api/v1/users/logout/:
+    post:
+      tags: [Auth]
+      summary: Log out (revoke a refresh token)
+      description: Puts the refresh token on the blacklist so it can't be used again. The access token keeps working until it expires, so the client should also delete it.
+      operationId: logout
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh]
+              properties:
+                refresh: {type: string, description: "The refresh token from login."}
+      responses:
+        '200':
+          description: Logged out.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: Logged out successfully.}
+        '400':
+          description: Token missing, invalid or already expired.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/auth/token/:
+    post:
+      tags: [Auth]
+      summary: Get a token pair (plain JWT login)
+      description: |
+        *Public.* The standard SimpleJWT login. Same as `/api/v1/users/login/` but
+        returns only the two tokens, without the user's profile. Same rate limits.
+      operationId: tokenObtainPair
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginRequest'}
+      responses:
+        '200':
+          description: Tokens issued.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenPair'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401':
+          description: Wrong credentials, or the account is not active.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: No active account found with the given credentials}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+
+  /api/v1/auth/token/refresh/:
+    post:
+      tags: [Auth]
+      summary: Get a new access token
+      description: |
+        *Public.* Swap a refresh token for a new access token **and** a new refresh
+        token (the old refresh token stops working). Refused if the password changed
+        since the token was issued. Rate limited to 60 a minute per IP.
+      operationId: tokenRefresh
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh]
+              properties:
+                refresh: {type: string}
+      responses:
+        '200':
+          description: New tokens.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenPair'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401':
+          description: Refresh token invalid, expired, blacklisted, or the password has changed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail: {type: string}
+                  code: {type: string, example: token_not_valid}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+
+  /api/v1/users/activate/:
+    post:
+      tags: [Auth]
+      summary: Activate a new staff account (email link)
+      description: |
+        *Public.* A new account starts **inactive**. The person gets an email with a
+        link (`/activate?uid=...&token=...` on the frontend); the frontend sends `uid`
+        and `token` here. Links last 24 hours. Rate limited to 20 a minute per IP.
+      operationId: activateUser
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EmailLink'}
+      responses:
+        '200':
+          description: Activated (or it already was).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: Account activated successfully. You can now log in.}
+        '400':
+          description: Invalid or expired link, or the account is suspended. (Also field errors if uid/token are missing.)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: This activation link has expired. Contact your administrator to resend it.}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+
+  /api/v1/users/password-reset/:
+    post:
+      tags: [Auth]
+      summary: Ask for a password reset email
+      description: |
+        *Public.* Always gives the same answer whether or not the email is registered,
+        so nobody can use it to find out who has an account. If it is, a reset link is
+        emailed. Rate limited: 10 an hour per IP and 3 an hour per email.
+      operationId: requestPasswordReset
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: {type: string, format: email}
+      responses:
+        '200':
+          description: Request accepted.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: "If that email is registered, a reset link has been sent."}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+
+  /api/v1/users/password-reset/confirm/:
+    post:
+      tags: [Auth]
+      summary: Set a new password from a reset link
+      description: "*Public.* Uses the `uid` and `token` from the reset email. Each link works once. Rate limited to 20 a minute per IP."
+      operationId: confirmPasswordReset
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uid, token, new_password, confirm_password]
+              properties:
+                uid: {type: string, format: uuid}
+                token: {type: string}
+                new_password: {type: string, format: password, minLength: 8, description: "Must pass Django's password rules (not too common, not all digits, not too like the email...)."}
+                confirm_password: {type: string, format: password}
+      responses:
+        '200':
+          description: Password changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: Password reset successfully. You can now log in.}
+        '400':
+          description: Passwords don't match, password too weak, or the link is invalid, expired or used.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+
+  # ------------------------------------------------------------------ USERS
+  /api/v1/users/me/:
+    get:
+      tags: [Users]
+      summary: My own profile
+      description: Any logged-in user.
+      operationId: getMe
+      responses:
+        '200':
+          description: The logged-in user.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/users/:
+    get:
+      tags: [Users]
+      summary: List staff accounts
+      description: |
+        **Admin or librarian.** Admins see every library's users (narrow with
+        `library_id`); librarians see only their own library's users.
+        Sorted by name. Fixed 50 per page (no `page_size`).
+      operationId: listUsers
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - name: library_id
+          in: query
+          description: Admins only (ignored for librarians). Only users of this library.
+          schema: {type: string, format: uuid}
+        - name: name
+          in: query
+          description: Words that must all appear in the name (any order, any case).
+          schema: {type: string}
+        - name: email
+          in: query
+          description: Words that must all appear in the email.
+          schema: {type: string}
+      responses:
+        '200':
+          description: One page of users.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaginatedUsers'}
+        '400':
+          description: library_id is not a valid id.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [Users]
+      summary: Create a staff account
+      description: |
+        **Admin only.** The account starts `inactive` and an activation email is
+        queued; the person activates it from the link. `library_id` defaults to the
+        admin's own library.
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserCreate'}
+      responses:
+        '201':
+          description: Created. `activation_email` says whether the email was queued.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/User'
+                  - type: object
+                    properties:
+                      activation_email: {type: string, enum: [queued, not_sent], description: "not_sent means the email queue was down: use resend-activation later."}
+        '400':
+          description: Validation error (email taken, weak password, bad role...).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+              example: {email: [An account with this email already exists.]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/users/{user_id}/:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      tags: [Users]
+      summary: Get one user
+      description: Any logged-in user, but only for users they can see (admin any user, librarian their library's users, anyone else only themselves). Others answer 404.
+      operationId: getUser
+      responses:
+        '200':
+          description: The user.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Users]
+      summary: Change a user
+      description: |
+        * **Admin**: may change `name`, `role`, `status` and `library_id` of anyone.
+          Setting a status other than `active` cancels the user's unused email links.
+        * **Anyone else**: may change only their **own** `name`. Any other field, or
+          another user, answers 403.
+
+        Passwords are changed with `change-password`, not here.
+      operationId: updateUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserUpdate'}
+      responses:
+        '200':
+          description: Updated user.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: Not allowed to change that user or that field.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: "You can only change your own name. Not allowed: role."}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [Users]
+      summary: Deactivate a user
+      description: "**Admin only.** Does not delete the row: sets `status` to `inactive` and cancels the user's email links. You can't deactivate yourself."
+      operationId: deactivateUser
+      responses:
+        '200':
+          description: Deactivated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: User deactivated successfully.}
+        '400':
+          description: Tried to deactivate your own account.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/users/{user_id}/change-password/:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    post:
+      tags: [Users]
+      summary: Change a password
+      description: |
+        **The account owner or an admin.**
+        * Changing **your own** password needs `current_password`; the answer includes
+          a new `access` and `refresh` token, because every older token stops working.
+        * An **admin** setting someone else's password doesn't send `current_password`.
+
+        Either way, all other sessions of that account are logged out.
+      operationId: changePassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_password]
+              properties:
+                current_password: {type: string, format: password, description: "Required when changing your own password."}
+                new_password: {type: string, format: password, minLength: 8, description: "Must differ from the current password and pass Django's password rules."}
+      responses:
+        '200':
+          description: Password changed. `access`/`refresh` only when you changed your own.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail: {type: string, example: Password updated successfully. Other sessions were logged out.}
+                  access: {type: string}
+                  refresh: {type: string}
+        '400':
+          description: Current password missing or wrong, or new password not accepted.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+              example: {current_password: [Current password is incorrect.]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/users/{user_id}/resend-activation/:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    post:
+      tags: [Users]
+      summary: Resend a user's activation email
+      description: "**Admin only.** Makes a new 24-hour link (older unused links stop working). Not for active or suspended accounts. No body."
+      operationId: resendUserActivation
+      responses:
+        '200':
+          description: Email queued.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '400':
+          description: The account is already active, or suspended.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+
+  # ------------------------------------------------------------------ LIBRARIES
+  /api/libraries/:
+    get:
+      tags: [Libraries]
+      summary: List libraries
+      description: "**Admin only.** Sorted by name. Fixed 50 per page."
+      operationId: listLibraries
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - name: name
+          in: query
+          description: Words that must all appear in the library name (any order, any case).
+          schema: {type: string}
+      responses:
+        '200':
+          description: One page of libraries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaginatedLibraries'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/libraries/mine/:
+    get:
+      tags: [Libraries]
+      summary: My own library
+      description: Any logged-in user. Read only. This is how a librarian sees their library's settings.
+      operationId: getMyLibrary
+      responses:
+        '200':
+          description: The library of the logged-in user.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Library'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/libraries/add/:
+    post:
+      tags: [Libraries]
+      summary: Create a library
+      description: |
+        **Admin only.** `library_code` (1 to 10 letters or digits, saved in capitals)
+        is part of every copy's barcode, so it can never change afterwards.
+        Name, code and url must be unique.
+      operationId: createLibrary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LibraryWrite'}
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Library'}
+        '400':
+          description: Validation error.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+              example: {library_code: [Another library already uses this code.]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/libraries/{library_id}/update/:
+    parameters:
+      - name: library_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    put:
+      tags: [Libraries]
+      summary: Replace a library's details
+      description: |
+        **Admin only.** Full update: send `name` and `library_code` (the same code as
+        now; it can't change). `enabled_modules` is **replaced** as a whole.
+        Setting `status` to `inactive` stops the library's staff from logging in and
+        blocks new loans and members; data is kept and it can be reactivated.
+      operationId: replaceLibrary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LibraryWrite'}
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Library'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Libraries]
+      summary: Change some of a library's details
+      description: |
+        **Admin only.** Send only the fields to change. `enabled_modules` is
+        **merged** into the current settings: a key set to `null` goes back to the
+        default, keys you don't send stay as they are.
+      operationId: updateLibrary
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LibraryPatch'}
+            example: {enabled_modules: {max_active_loans: 8, fine_per_day: null}}
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Library'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ------------------------------------------------------------------ BOOKS
+  /api/books/:
+    get:
+      tags: [Books]
+      summary: List and search books
+      description: |
+        **Admin or librarian.** The catalogue is shared by all libraries, so
+        librarians see every book. Fixed 50 per page. Default sort: title.
+        Text filters (`title`, `authors`...) match when every word appears.
+      operationId: listBooks
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - name: search
+          in: query
+          description: Words to find in title, subtitle, authors or ISBNs.
+          schema: {type: string}
+        - {name: title, in: query, schema: {type: string}}
+        - {name: subtitle, in: query, schema: {type: string}}
+        - {name: authors, in: query, schema: {type: string}}
+        - {name: isbn_13, in: query, description: "Partial match.", schema: {type: string}}
+        - {name: isbn_10, in: query, description: "Partial match.", schema: {type: string}}
+        - {name: genre, in: query, description: "Exact genre, any case.", schema: {type: string}}
+        - {name: publication_year, in: query, schema: {type: integer}}
+        - {name: publication_year_min, in: query, schema: {type: integer}}
+        - {name: publication_year_max, in: query, schema: {type: integer}}
+        - {name: created_at_after, in: query, description: "Added on or after this date.", schema: {type: string, format: date}}
+        - {name: created_at_before, in: query, description: "Added on or before this date.", schema: {type: string, format: date}}
+        - name: ordering
+          in: query
+          schema:
+            type: string
+            enum: [title, -title, publication_year, -publication_year, created_at, -created_at]
+      responses:
+        '200':
+          description: One page of books.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaginatedBooks'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/books/add/:
+    post:
+      tags: [Books]
+      summary: Add a book to the catalogue
+      description: "**Admin only.** One book per request. ISBNs may contain spaces or dashes (they are stripped) and must be unique."
+      operationId: createBook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BookWrite'}
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '400':
+          description: Validation error.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+              example: {isbn_13: [A book with this ISBN-13 already exists.]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/books/{book_id}/update/:
+    parameters:
+      - name: book_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    put:
+      tags: [Books]
+      summary: Replace a book's details
+      description: "**Admin only.** Full update: `title` and `authors` are required."
+      operationId: replaceBook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BookWrite'}
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Books]
+      summary: Change some of a book's details
+      description: "**Admin only.** Send only the fields to change."
+      operationId: updateBook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BookPatch'}
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/books/bulk-update/:
+    patch:
+      tags: [Books]
+      summary: Set genre and/or year on many books
+      description: "**Admin only.** Up to 1000 ids. Send at least one of `genre` or `publication_year` (null clears it). Unknown ids are listed, not an error."
+      operationId: bulkUpdateBooks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [book_ids]
+              properties:
+                book_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: {type: string, format: uuid}
+                genre: {type: string, maxLength: 100, nullable: true}
+                publication_year: {type: integer, nullable: true}
+      responses:
+        '200':
+          description: Done.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  updated_count: {type: integer}
+                  not_found_ids:
+                    type: array
+                    items: {type: string, format: uuid}
+                  applied_fields:
+                    type: object
+                    description: The fields and values that were written.
+                    example: {genre: Fantasy}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/books/stats/:
+    get:
+      tags: [Books]
+      summary: Catalogue statistics
+      description: "**Admin only.** Totals, year range, the 50 biggest genres and how many books lack ISBNs or a description."
+      operationId: bookStats
+      responses:
+        '200':
+          description: Statistics.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookStats'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/books/export/:
+    get:
+      tags: [Books]
+      summary: Download books as CSV or JSON
+      description: |
+        **Admin only.** Takes the same search, filter and ordering parameters as
+        `GET /api/books/` (all of them work here too), but returns every matching
+        row in one file, at most 10,000 rows. Narrow the filters if you hit the limit.
+      operationId: exportBooks
+      parameters:
+        - $ref: '#/components/parameters/ExportFormat'
+        - {name: search, in: query, schema: {type: string}}
+        - {name: genre, in: query, schema: {type: string}}
+        - {name: ordering, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: The file (sent as a download).
+          content:
+            text/csv:
+              schema: {type: string, description: "Columns: book_id, title, subtitle, authors, publication_year, genre, description, isbn_13, isbn_10, cover_image, created_at"}
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Book'}
+        '400': {$ref: '#/components/responses/ExportError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/books/import/:
+    post:
+      tags: [Books]
+      summary: Import books from a CSV file
+      description: |
+        **Admin only.** Upload a UTF-8 CSV (at most 5,000 rows) as form field `file`.
+        Columns: `title`, `authors` (required), `subtitle`, `publication_year`,
+        `genre`, `description`, `isbn_13`, `isbn_10`, `cover_image`.
+
+        A row is skipped as a duplicate when its ISBN is already in the catalogue (or
+        earlier in the file), or, for rows without ISBNs, when a book with the same
+        title and authors exists. Rows are numbered as in a spreadsheet (header = row 1).
+
+        Status: **201** if any book was created, **400** if none were created and some
+        rows failed, **200** otherwise (e.g. everything was a duplicate).
+      operationId: importBooks
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: {type: string, format: binary}
+      responses:
+        '201':
+          description: Some books created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookImportResult'}
+        '200':
+          description: Nothing new to create.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookImportResult'}
+        '400':
+          description: No file, too many rows, or every row failed.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/BookImportResult'
+                  - $ref: '#/components/schemas/Detail'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+
+  # ------------------------------------------------------------------ MEMBERS
+  /api/members/:
+    get:
+      tags: [Members]
+      summary: List and search members
+      description: |
+        **Admin or librarian** (librarians: own library only).
+        **By default only `active` members are listed.** Pass `status` (or
+        `needs_resend`) to see inactive ones. Fixed 30 per page. Default sort: oldest first.
+      operationId: listMembers
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - name: search
+          in: query
+          description: Words to find in name, membership number, email or phone.
+          schema: {type: string}
+        - {name: name, in: query, description: "All words must appear in the name.", schema: {type: string}}
+        - {name: email, in: query, schema: {type: string}}
+        - {name: membership_no, in: query, schema: {type: string}}
+        - {name: phone_number, in: query, description: "Digits only are compared, so 0712 345 678 matches 0712-345-678.", schema: {type: string}}
+        - {name: status, in: query, schema: {type: string, enum: [active, inactive]}}
+        - {name: gender, in: query, schema: {type: string, enum: [male, female]}}
+        - {name: membership_type, in: query, schema: {type: string, enum: [student, normal]}}
+        - name: needs_resend
+          in: query
+          description: "true: inactive members with no working activation link (their link expired). false: everyone else."
+          schema: {type: boolean}
+        - {name: created_at_after, in: query, schema: {type: string, format: date}}
+        - {name: created_at_before, in: query, schema: {type: string, format: date}}
+        - name: ordering
+          in: query
+          schema:
+            type: string
+            enum: [name, -name, membership_no, -membership_no, created_at, -created_at]
+      responses:
+        '200':
+          description: One page of members.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaginatedMembers'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/members/add/:
+    post:
+      tags: [Members]
+      summary: Register a member
+      description: |
+        **Admin or librarian.** Librarians can only add members to their own library.
+        The member starts `inactive` (any `status` sent is ignored) and a welcome email
+        with a confirmation link is queued; they become active by clicking it.
+        `membership_no` is given automatically. Email and phone must be unique within
+        the library. Not allowed for an inactive library.
+      operationId: createMember
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemberWrite'}
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Member'
+                  - type: object
+                    properties:
+                      activation_email: {type: string, enum: [queued, not_sent]}
+        '400':
+          description: Validation error, or the library is inactive.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+              example: {email: [A member with this email already exists in this library.]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: A librarian tried to add a member to another library.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+
+  /api/members/{member_id}/update/:
+    parameters:
+      - name: member_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    put:
+      tags: [Members]
+      summary: Replace a member's details
+      description: |
+        **Admin or librarian** (own library). Full update: send `library` (the same
+        library; it can never change), `name`, `email` and `phone_number`.
+        `status` may be set to `inactive`, but **not** to `active`: activation only
+        happens through the email link.
+      operationId: replaceMember
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemberWrite'}
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Member'}
+        '400':
+          description: Validation error (including trying to change the library or to activate).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    patch:
+      tags: [Members]
+      summary: Change some of a member's details
+      description: "**Admin or librarian** (own library). Same rules as PUT, but send only the fields to change."
+      operationId: updateMember
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MemberPatch'}
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Member'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/members/bulk-update/:
+    patch:
+      tags: [Members]
+      summary: Change many members at once
+      description: |
+        **Admin or librarian.** Up to 1000 ids. Send at least one of `status`
+        (only `inactive` is allowed), `gender`, `membership_type`. Members outside your
+        library are silently skipped (they are not counted in `updated_count`).
+      operationId: bulkUpdateMembers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [member_ids]
+              properties:
+                member_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: {type: string, format: uuid}
+                status: {type: string, enum: [inactive]}
+                gender: {type: string, enum: [male, female]}
+                membership_type: {type: string, enum: [student, normal]}
+      responses:
+        '200':
+          description: Done.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  updated_count: {type: integer}
+                  fields_updated: {type: object, example: {membership_type: student}}
+        '400':
+          description: Bad ids, bad values, too many ids, nothing to change, or status=active.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail: {type: string}
+                  invalid_ids: {type: array, items: {type: string}}
+                  status: {type: string}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/members/stats/:
+    get:
+      tags: [Members]
+      summary: Member statistics
+      description: "**Admin or librarian.** Counts for your library (admins: all libraries)."
+      operationId: memberStats
+      responses:
+        '200':
+          description: Statistics.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MemberStats'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/members/export/:
+    get:
+      tags: [Members]
+      summary: Download members as CSV or JSON
+      description: |
+        **Admin or librarian** (own library). Takes the same search, filter and
+        ordering parameters as `GET /api/members/`, except that it does **not** hide
+        inactive members by default. At most 10,000 rows. Values that start with
+        `=`, `+`, `-` or `@` get a leading `'` in the CSV so spreadsheets don't run them.
+      operationId: exportMembers
+      parameters:
+        - $ref: '#/components/parameters/ExportFormat'
+        - {name: search, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string, enum: [active, inactive]}}
+        - {name: ordering, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: The file.
+          content:
+            text/csv:
+              schema: {type: string, description: "Columns: member_id, library_id, membership_no, name, email, phone_number, address, gender, membership_type, status, created_at"}
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Member'}
+        '400': {$ref: '#/components/responses/ExportError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/members/import/:
+    post:
+      tags: [Members]
+      summary: Import members from a CSV file
+      description: |
+        **Admin or librarian.** Upload a UTF-8 CSV (at most 5,000 rows) as form field
+        `file`. Columns: `name`, `email`, `phone_number` (required), `address`,
+        `gender`, `membership_type`. Any `library`, `membership_no` or `status` column
+        is ignored. Librarians import into their own library; admins must also send
+        `library_id`. Every new member starts inactive and gets a welcome email.
+
+        **201** when every row was created, **207** when some rows had errors (the
+        good rows are still created).
+      operationId: importMembers
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: {type: string, format: binary}
+                library_id: {type: string, format: uuid, description: "Admins only (required for them)."}
+      responses:
+        '201':
+          description: All rows created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MemberImportResult'}
+        '207':
+          description: Some rows had errors.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MemberImportResult'}
+        '400':
+          description: No file, too many rows, library missing, not found or inactive, or a concurrent import clashed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/members/activate/:
+    post:
+      tags: [Members]
+      summary: Confirm a membership (email link)
+      description: "*Public.* The member clicks the link in their welcome email (`/members/confirm?uid=...&token=...` on the frontend), which sends `uid` and `token` here. Links last 24 hours."
+      operationId: activateMember
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EmailLink'}
+      responses:
+        '200':
+          description: Confirmed (or it already was).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: Membership confirmed. You are now an active member.}
+        '400':
+          description: Invalid or expired link.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+
+  /api/members/{member_id}/resend-activation/:
+    parameters:
+      - name: member_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    post:
+      tags: [Members]
+      summary: Resend a member's confirmation email
+      description: "**Admin or librarian** (own library). Makes a new 24-hour link; older unused links stop working. No body."
+      operationId: resendMemberActivation
+      responses:
+        '200':
+          description: Email queued.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '400':
+          description: The member is already active.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+
+  # ------------------------------------------------------------------ BOOK COPIES
+  /api/book-copies/:
+    get:
+      tags: [Book copies]
+      summary: List and search copies
+      description: "**Admin or librarian** (own library). Newest first by default. 20 per page; `page_size` up to 100."
+      operationId: listBookCopies
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: search
+          in: query
+          description: Words to find in barcode (partial), book title or shelf location.
+          schema: {type: string}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/CopyStatus'}}
+        - {name: condition, in: query, schema: {$ref: '#/components/schemas/CopyCondition'}}
+        - {name: library, in: query, description: "Library id.", schema: {type: string, format: uuid}}
+        - {name: book_name, in: query, description: "Part of the book title.", schema: {type: string}}
+        - name: ordering
+          in: query
+          schema:
+            type: string
+            enum: [created_at, -created_at, acquired_at, -acquired_at]
+      responses:
+        '200':
+          description: One page of copies.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaginatedBookCopies'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/book-copies/{identifier}/:
+    parameters:
+      - name: identifier
+        in: path
+        required: true
+        description: The copy's id (UUID) **or** its barcode. This is what a barcode scanner screen calls.
+        schema: {type: string}
+    get:
+      tags: [Book copies]
+      summary: Get one copy by id or barcode
+      description: "**Admin or librarian** (own library)."
+      operationId: getBookCopy
+      responses:
+        '200':
+          description: The copy.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookCopy'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/book-copies/add/:
+    post:
+      tags: [Book copies]
+      summary: Add one or many copies
+      description: |
+        **Admin or librarian** (librarians: own library only).
+
+        Send **one object** or **an array** of objects. Each object can carry
+        `quantity` to make several identical copies. Without a `barcode`, one is made
+        automatically (from the library code and the book's ISBN or title). A
+        `barcode` can only be given when `quantity` is 1. At most 500 copies per request.
+        A new copy may start as `available`, `damaged`, `lost` or `unavailable`.
+
+        **Answer:** one object when you sent one object that made one copy; otherwise
+        an array. All-or-nothing: if anything fails, nothing is created.
+      operationId: createBookCopies
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/BookCopyCreate'
+                - type: array
+                  minItems: 1
+                  items: {$ref: '#/components/schemas/BookCopyCreate'}
+            examples:
+              one:
+                summary: One copy, automatic barcode
+                value: {library: 3fa85f64-5717-4562-b3fc-2c963f66afa6, book: 7c9e6679-7425-40de-944b-e07fc1f90ae7}
+              several:
+                summary: Five copies of one book
+                value: {library: 3fa85f64-5717-4562-b3fc-2c963f66afa6, book: 7c9e6679-7425-40de-944b-e07fc1f90ae7, quantity: 5, shelf_location: A-12}
+              batch:
+                summary: Array of specs
+                value:
+                  - {library: 3fa85f64-5717-4562-b3fc-2c963f66afa6, book: 7c9e6679-7425-40de-944b-e07fc1f90ae7, quantity: 2}
+                  - {library: 3fa85f64-5717-4562-b3fc-2c963f66afa6, book: 9b2e1f0a-0c4e-4a8e-8f0e-2d1c3b4a5e6f, barcode: MAIN-0099}
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/BookCopy'
+                  - type: array
+                    items: {$ref: '#/components/schemas/BookCopy'}
+        '400':
+          description: |
+            Validation error. For field errors the answer is an **array** with one
+            error object per item you sent (`{}` for good items). Other problems
+            (barcode already used, more than 500 copies...) answer `{"detail": ...}`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items: {$ref: '#/components/schemas/ValidationErrors'}
+                  - type: object
+                    properties:
+                      detail: {type: string}
+                      barcodes: {type: array, items: {type: string}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          description: A librarian tried to add copies to another library.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '409':
+          description: Two requests made the same barcode at the same time. Nothing was created; retry.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+
+  /api/book-copies/{id}/update/:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    put:
+      tags: [Book copies]
+      summary: Update a copy
+      description: |
+        **Admin or librarian** (own library). Only `status`, `condition`,
+        `shelf_location` and `acquired_at` can change; a copy's library, book and
+        barcode are permanent.
+
+        **Status rules:** by hand you may set `available`, `damaged`, `lost` or
+        `unavailable`. `checked_out` and `reserved` are set only by loans and
+        reservations, and a copy that is checked out or reserved can't be changed by
+        hand (answers 409). PUT and PATCH behave the same here (every field is optional).
+      operationId: replaceBookCopy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BookCopyUpdate'}
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookCopy'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: The status change is not allowed by hand.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+    patch:
+      tags: [Book copies]
+      summary: Update a copy (partial)
+      description: Same as PUT.
+      operationId: updateBookCopy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BookCopyUpdate'}
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookCopy'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: The status change is not allowed by hand.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+
+  /api/book-copies/bulk-update/:
+    patch:
+      tags: [Book copies]
+      summary: Update many copies
+      description: |
+        **Admin or librarian** (own library). An array of up to 1000 items, each with
+        an `id` and at least one field to change. Same status rules as the single
+        update. All-or-nothing. Returns the updated copies.
+      operationId: bulkUpdateBookCopies
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 1000
+              items: {$ref: '#/components/schemas/BookCopyBulkUpdateItem'}
+      responses:
+        '200':
+          description: Updated copies.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/BookCopy'}
+        '400':
+          description: Validation errors (array, one per item), duplicate ids, too many items, or ids not found (`missing_ids`).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items: {$ref: '#/components/schemas/ValidationErrors'}
+                  - type: object
+                    properties:
+                      detail: {type: string}
+                      missing_ids: {type: array, items: {type: string, format: uuid}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: A status change is not allowed. Nothing was changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ItemErrors'}
+
+  /api/book-copies/stats/:
+    get:
+      tags: [Book copies]
+      summary: Copy statistics
+      description: "**Admin or librarian.** Counts for your library (admins: all libraries, with a per-library breakdown)."
+      operationId: bookCopyStats
+      responses:
+        '200':
+          description: Statistics.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookCopyStats'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/book-copies/export/:
+    get:
+      tags: [Book copies]
+      summary: Download copies as CSV or JSON
+      description: "**Admin or librarian** (own library). Same search, filter and ordering parameters as the list. At most 10,000 rows."
+      operationId: exportBookCopies
+      parameters:
+        - $ref: '#/components/parameters/ExportFormat'
+        - {name: search, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/CopyStatus'}}
+        - {name: library, in: query, schema: {type: string, format: uuid}}
+        - {name: ordering, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: The file.
+          content:
+            text/csv:
+              schema: {type: string, description: "Columns: id, library, library_name, book, book_title, barcode, status, condition, shelf_location, acquired_at, created_at"}
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/BookCopy'}
+        '400': {$ref: '#/components/responses/ExportError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/book-copies/import/:
+    post:
+      tags: [Book copies]
+      summary: Import copies from a CSV file (create or update by barcode)
+      description: |
+        **Admin or librarian** (librarians: own library only). Upload a UTF-8 `.csv`
+        file (at most 10 MB and 10,000 rows) as form field `file`.
+
+        Columns: `library`, `book`, `barcode` (required; library and book are ids),
+        then optional `status`, `condition`, `shelf_location`, `acquired_at`.
+        A barcode that already exists **updates** that copy (its library and book must
+        match); a new barcode **creates** a copy. Bad rows are listed in `errors` and
+        skipped; the good rows are saved.
+      operationId: importBookCopies
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: {type: string, format: binary}
+      responses:
+        '200':
+          description: Import finished (check `errors`).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  created: {type: integer}
+                  updated: {type: integer}
+                  error_count: {type: integer}
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        row: {type: integer, description: "Spreadsheet row number (header is row 1)."}
+                        barcode: {type: string, nullable: true}
+                        errors:
+                          type: object
+                          additionalProperties: {type: string}
+                          example: {barcode: Duplicate barcode in CSV.}
+        '400':
+          description: No file, not .csv, too big, not UTF-8, missing columns or too many rows.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: Clashed with a change made at the same time. Nothing was saved; retry.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+
+  # ------------------------------------------------------------------ BORROW TRANSACTIONS
+  /api/borrow-transactions/:
+    get:
+      tags: [Borrow transactions]
+      summary: List loans
+      description: "**Admin or librarian** (own library). Newest first. 20 per page; `page_size` up to 100."
+      operationId: listLoans
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/LoanStatus'}}
+        - {name: member, in: query, description: "Member id.", schema: {type: string, format: uuid}}
+        - {name: book_copy, in: query, description: "Copy id.", schema: {type: string, format: uuid}}
+        - {name: search, in: query, description: "Words to find in member name, book title or barcode.", schema: {type: string}}
+        - name: ordering
+          in: query
+          schema:
+            type: string
+            enum: [borrowed_at, -borrowed_at, due_date, -due_date, created_at, -created_at]
+      responses:
+        '200':
+          description: One page of loans.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaginatedLoans'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/borrow-transactions/{id}/:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      tags: [Borrow transactions]
+      summary: Get one loan
+      description: "**Admin or librarian** (own library)."
+      operationId: getLoan
+      responses:
+        '200':
+          description: The loan.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BorrowTransaction'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/borrow-transactions/active/{identifier}/:
+    parameters:
+      - name: identifier
+        in: path
+        required: true
+        description: The copy's id (UUID) or barcode.
+        schema: {type: string}
+    get:
+      tags: [Borrow transactions]
+      summary: Find the open loan of a copy
+      description: |
+        **Admin or librarian** (own library). Used by the return screen right after
+        scanning a barcode, to get the loan id for `{id}/return/`. Returns the copy's
+        loan that has not been returned yet.
+      operationId: getOpenLoanForCopy
+      responses:
+        '200':
+          description: The open loan.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BorrowTransaction'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: The copy has no open loan (or isn't in your library).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: No open loan found for this copy.}
+
+  /api/borrow-transactions/checkout/:
+    post:
+      tags: [Borrow transactions]
+      summary: Lend a copy to a member
+      description: |
+        **Admin or librarian** (own library). Creates a loan and marks the copy
+        `checked_out`. The member must be `active`, the library active, and the member
+        under the library's loan limit (lost loans don't count). The copy must be
+        `available`, or `reserved` with a hold for **this** member (the hold is then
+        closed). `due_date` defaults to today plus the library's loan period.
+      operationId: checkout
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CheckoutRequest'}
+      responses:
+        '201':
+          description: Loan created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BorrowTransaction'}
+        '400':
+          description: Validation error (unknown ids, copy not available), or the member and copy are in different libraries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+              example: {book_copy: ["This copy is not available to borrow (current status: checked_out)."]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: Member or copy not in your library.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '409':
+          description: Member inactive, library inactive, loan limit reached, the copy is held for someone else, or the copy already has an open loan.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: This member has reached their active loan limit (5).}
+
+  /api/borrow-transactions/batch-checkout/:
+    post:
+      tags: [Borrow transactions]
+      summary: Lend several copies to one member
+      description: "**Admin or librarian.** Same rules as checkout, for a list of copies. All-or-nothing: one bad copy, or going over the loan limit, fails the whole batch."
+      operationId: batchCheckout
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchCheckoutRequest'}
+      responses:
+        '201':
+          description: Loans created.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/BorrowTransaction'}
+        '400': {$ref: '#/components/responses/ValidationError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: Member not in your library.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '409':
+          description: One or more copies can't be lent (each listed in `errors`), or a member or limit problem (`detail` only). Nothing was created.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail: {type: string}
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        book_copy: {type: string, format: uuid}
+                        barcode: {type: string}
+                        error: {type: string}
+
+  /api/borrow-transactions/{id}/return/:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The loan id.
+        schema: {type: string, format: uuid}
+    post:
+      tags: [Borrow transactions]
+      summary: Return a loan
+      description: |
+        **Admin or librarian** (own library). Marks the loan `returned`, works out the
+        fine (days late x the library's daily fine, unless waived) and frees the copy:
+        it goes to the next person waiting for the book, or back to `available`.
+        With `condition: damaged` the copy becomes `damaged` instead.
+        The body may be empty (`{}`).
+      operationId: returnLoan
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReturnRequest'}
+      responses:
+        '200':
+          description: Returned.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BorrowTransaction'}
+        '400':
+          description: Already returned, or returned_at before borrowed_at / in the future.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/borrow-transactions/batch-return/:
+    post:
+      tags: [Borrow transactions]
+      summary: Return several loans of one member
+      description: "**Admin or librarian** (own library). All loans must belong to the same member. All-or-nothing."
+      operationId: batchReturn
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BatchReturnRequest'}
+      responses:
+        '200':
+          description: Returned loans.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/BorrowTransaction'}
+        '400':
+          description: Validation error, loans of more than one member, or a bad returned_at.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ItemErrors'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: A loan was not found or is already returned. Nothing was changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ItemErrors'}
+
+  /api/borrow-transactions/{id}/update/:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    put:
+      tags: [Borrow transactions]
+      summary: Correct a loan
+      description: |
+        **Admin or librarian** (own library). For fixing mistakes. You can change
+        `borrowed_at`, `due_date`, `returned_at`, `status` and `fine_waived`; the copy's
+        status follows the loan automatically. PUT needs `borrowed_at` and `due_date`.
+
+        Rules:
+        * `fine_amount` can't be edited: waive with `fine_waived: true`; un-waiving
+          (`false`) recalculates the fine.
+        * Status `returned` needs a `returned_at` (now, if you don't send one);
+          `returned_at` can only be set on a returned loan.
+        * Dates must be in order (due and return not before borrowed; return not in the future).
+        * A returned loan can't be marked `lost`, and it can only be re-opened if its copy
+          is `available` (otherwise 409).
+      operationId: replaceLoan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoanCorrection'}
+      responses:
+        '200':
+          description: Corrected loan.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoanCorrectionResponse'}
+        '400':
+          description: The correction breaks a rule.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: due_date cannot be before borrowed_at.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: The loan can't be re-opened, or the copy already has another open loan.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+    patch:
+      tags: [Borrow transactions]
+      summary: Correct a loan (partial)
+      description: Same rules as PUT; send only the fields to change.
+      operationId: updateLoan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoanCorrection'}
+            example: {fine_waived: true}
+      responses:
+        '200':
+          description: Corrected loan.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoanCorrectionResponse'}
+        '400':
+          description: The correction breaks a rule.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: The loan can't be re-opened, or the copy already has another open loan.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+
+  /api/borrow-transactions/bulk-update/:
+    patch:
+      tags: [Borrow transactions]
+      summary: Correct many loans
+      description: |
+        **Admin or librarian** (own library). An array of up to 200 items. Each item
+        has an `id` and any of `status`, `due_date`, `returned_at`, `fine_waived`.
+        Same rules as the single correction. All-or-nothing: the first loan that breaks
+        a rule stops the batch, and the answer names it in `id`.
+      operationId: bulkUpdateLoans
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 200
+              items: {$ref: '#/components/schemas/LoanBulkUpdateItem'}
+      responses:
+        '200':
+          description: Corrected loans, in the order you sent them.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/BorrowTransaction'}
+        '400':
+          description: Validation errors (array), duplicate ids, too many items, ids not found (`missing_ids`), or a rule broken (`detail` and `id`).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items: {$ref: '#/components/schemas/ValidationErrors'}
+                  - type: object
+                    properties:
+                      detail: {type: string}
+                      id: {type: string, format: uuid}
+                      missing_ids: {type: array, items: {type: string, format: uuid}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: A loan can't be re-opened, or a copy already has an open loan.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  detail: {type: string}
+                  id: {type: string, format: uuid}
+
+  /api/borrow-transactions/stats/:
+    get:
+      tags: [Borrow transactions]
+      summary: Loan statistics
+      description: |
+        **Admin or librarian** (own library). `currently_borrowed` = not returned and
+        not lost. `currently_overdue` = those past their due date (worked out from the
+        date, so it is right even before the nightly job updates statuses).
+      operationId: loanStats
+      responses:
+        '200':
+          description: Statistics.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoanStats'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/borrow-transactions/export/:
+    get:
+      tags: [Borrow transactions]
+      summary: Download loans as CSV or JSON
+      description: "**Admin or librarian** (own library). Same search, filter and ordering parameters as the list. At most 10,000 rows."
+      operationId: exportLoans
+      parameters:
+        - $ref: '#/components/parameters/ExportFormat'
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/LoanStatus'}}
+        - {name: member, in: query, schema: {type: string, format: uuid}}
+        - {name: book_copy, in: query, schema: {type: string, format: uuid}}
+        - {name: search, in: query, schema: {type: string}}
+        - {name: ordering, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: The file.
+          content:
+            text/csv:
+              schema: {type: string, description: "Columns: id, member, member_name, book_copy, barcode, book_title, borrowed_at, due_date, returned_at, status, fine_amount, fine_waived, is_overdue, days_overdue, created_at"}
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/BorrowTransaction'}
+        '400': {$ref: '#/components/responses/ExportError'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  # ------------------------------------------------------------------ RESERVATIONS
+  /api/reservations/:
+    get:
+      tags: [Reservations]
+      summary: List reservations
+      description: "**Admin or librarian** (own library). Newest first. 20 per page; `page_size` up to 100."
+      operationId: listReservations
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/ReservationStatus'}}
+        - {name: book, in: query, description: "Book id.", schema: {type: string, format: uuid}}
+        - {name: book_copy, in: query, description: "Copy id.", schema: {type: string, format: uuid}}
+        - {name: member, in: query, description: "Member id.", schema: {type: string, format: uuid}}
+        - {name: reserved_after, in: query, schema: {type: string, format: date-time}}
+        - {name: reserved_before, in: query, schema: {type: string, format: date-time}}
+        - {name: expires_after, in: query, schema: {type: string, format: date-time}}
+        - {name: expires_before, in: query, schema: {type: string, format: date-time}}
+        - {name: search, in: query, description: "Words to find in the member's name or email.", schema: {type: string}}
+      responses:
+        '200':
+          description: One page of reservations.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaginatedReservations'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [Reservations]
+      summary: Reserve a book for a member
+      description: |
+        **Admin or librarian.** The reservation is made in the **member's** library.
+        Librarians can only reserve for members of their own library (another
+        library's member answers 400 on `member`, as if the id didn't exist). The
+        member and the library must be active (409 otherwise).
+
+        If a copy is available now, it is put on hold at once (`reserved`, kept for
+        3 days) and the member is emailed. Otherwise the member joins the waiting list
+        (`waiting`) and gets the next copy that is returned.
+      operationId: createReservation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [book, member]
+              properties:
+                book: {type: string, format: uuid, description: "Book id."}
+                member: {type: string, format: uuid, description: "Member id."}
+      responses:
+        '201':
+          description: Created. Fetch the list to see its status and queue position.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string, format: uuid}
+                  book: {type: string, format: uuid}
+                  member: {type: string, format: uuid}
+        '400':
+          description: Unknown book or member, a member of another library, or the member's library has no copies of this book.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+              example: {member: [Member not found.]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409':
+          description: The member is not active, or the library is inactive.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: This member is not active and cannot reserve books.}
+
+  /api/reservations/{id}/cancel/:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    post:
+      tags: [Reservations]
+      summary: Cancel a reservation
+      description: "**Admin or librarian** (own library). Only `waiting` or `reserved` reservations can be cancelled. A held copy is passed to the next person waiting, or becomes available. No body."
+      operationId: cancelReservation
+      responses:
+        '200':
+          description: Cancelled.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: Reservation cancelled successfully.}
+        '400':
+          description: The reservation is already closed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Detail'}
+              example: {detail: "Cannot cancel a reservation with status 'checked_out'."}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ------------------------------------------------------------------ INVENTORY
+  /api/inventory/:
+    get:
+      tags: [Inventory]
+      summary: Copy counts per book and library
+      description: |
+        **Admin or librarian** (own library). Read only: the counts are updated
+        automatically whenever copies, loans or reservations change. Sorted by book
+        title, then library. 100 per page (`page_size` up to 100).
+      operationId: listInventory
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - name: page_size
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 100}
+        - {name: search, in: query, description: "Words to find in book title, authors or ISBNs.", schema: {type: string}}
+        - {name: book_id, in: query, schema: {type: string, format: uuid}}
+        - {name: library_id, in: query, description: "Admins only (ignored for librarians).", schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: One page of inventory rows.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PaginatedInventory'}
+        '400':
+          description: book_id or library_id is not a valid id.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ValidationErrors'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+# ====================================================================== COMPONENTS
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: The `access` token from login. Paste it without the word Bearer.
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      description: Page number, starting at 1.
+      schema: {type: integer, minimum: 1, default: 1}
+    PageSize:
+      name: page_size
+      in: query
+      description: Rows per page (at most 100).
+      schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+    ExportFormat:
+      name: format
+      in: query
+      description: File type of the download.
+      schema: {type: string, enum: [csv, json], default: csv}
+
+  responses:
+    ValidationError:
+      description: Validation error. Field name -> list of messages.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ValidationErrors'}
+    Unauthorized:
+      description: Not logged in, or the token expired or was revoked.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Detail'}
+          example: {detail: Authentication credentials were not provided.}
+    Forbidden:
+      description: Your role isn't allowed to do this.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Detail'}
+          example: {detail: Admin or Librarian role required.}
+    NotFound:
+      description: Not found (or it belongs to another library).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Detail'}
+          example: {detail: Not found.}
+    Conflict:
+      description: Conflicts with the current state or a change made at the same time.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Detail'}
+    TooManyRequests:
+      description: Too many attempts. Wait the number of seconds in the Retry-After header.
+      headers:
+        Retry-After:
+          schema: {type: integer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Detail'}
+          example: {detail: Request was throttled. Expected available in 42 seconds.}
+    ServiceUnavailable:
+      description: The email queue is down, so the email could not be queued. Try again in a few minutes.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Detail'}
+    ExportError:
+      description: Unknown format, or more than 10,000 rows match (add filters).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Detail'}
+          example: {detail: "This export would contain 25000 rows; the limit is 10000. Add a filter (status, dates, member...) to narrow it down."}
+
+  schemas:
+    # ---------- shared
+    Detail:
+      type: object
+      properties:
+        detail: {type: string}
+    ValidationErrors:
+      type: object
+      description: Field name -> list of error messages. `non_field_errors` holds errors about the whole object.
+      additionalProperties:
+        oneOf:
+          - type: array
+            items: {type: string}
+          - type: string
+      example: {name: [This field is required.]}
+    ItemErrors:
+      type: object
+      properties:
+        detail: {type: string}
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string, format: uuid}
+              error: {type: string}
+              member: {type: string, format: uuid}
+    PageMeta:
+      type: object
+      properties:
+        count: {type: integer, description: "Total rows across all pages.", example: 123}
+        next: {type: string, format: uri, nullable: true, description: "URL of the next page (null on the last page)."}
+        previous: {type: string, format: uri, nullable: true}
+    EmailLink:
+      type: object
+      required: [uid, token]
+      properties:
+        uid: {type: string, format: uuid, description: "The `uid` value from the link."}
+        token: {type: string, description: "The `token` value from the link."}
+
+    # ---------- auth & users
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: {type: string, format: email, example: librarian@example.com}
+        password: {type: string, format: password}
+    TokenPair:
+      type: object
+      properties:
+        access: {type: string, description: "Send as `Authorization: Bearer <access>`. Lasts 24 hours."}
+        refresh: {type: string, description: "Use to get new tokens. Lasts 7 days."}
+    LoginResponse:
+      allOf:
+        - $ref: '#/components/schemas/TokenPair'
+        - type: object
+          properties:
+            user: {$ref: '#/components/schemas/User'}
+    UserRole:
+      type: string
+      enum: [admin, librarian, user]
+      description: "`user` is an old role: existing accounts may have it, but new accounts can only be admin or librarian."
+    UserStatus:
+      type: string
+      enum: [active, inactive, suspended]
+    User:
+      type: object
+      properties:
+        user_id: {type: string, format: uuid, readOnly: true}
+        library_id: {type: string, format: uuid}
+        name: {type: string, maxLength: 120}
+        email: {type: string, format: email}
+        role: {$ref: '#/components/schemas/UserRole'}
+        status: {$ref: '#/components/schemas/UserStatus'}
+    UserCreate:
+      type: object
+      required: [name, email, password, role]
+      properties:
+        library_id: {type: string, format: uuid, description: "Defaults to the admin's own library."}
+        name: {type: string, maxLength: 120}
+        email: {type: string, format: email, maxLength: 255, description: "Saved in lower case; must be unused."}
+        password: {type: string, format: password, minLength: 8, writeOnly: true}
+        role: {type: string, enum: [admin, librarian]}
+    UserUpdate:
+      type: object
+      description: Non-admins may send only `name`, and only for themselves.
+      properties:
+        name: {type: string, maxLength: 120}
+        role: {type: string, enum: [admin, librarian], description: "Admins only."}
+        status: {$ref: '#/components/schemas/UserStatus'}
+        library_id: {type: string, format: uuid, description: "Admins only."}
+
+    # ---------- libraries
+    EnabledModules:
+      type: object
+      description: |
+        Free-form settings object. Three keys control lending (left out or null =
+        the default):
+        * `max_active_loans`: loans a member may have at once, 1 to 1000 (default 5).
+        * `loan_period_days`: days until a new loan is due, 1 to 365 (default 14).
+        * `fine_per_day`: fine per day late, 0 to 1000, at most 2 decimals (default 0.50).
+      additionalProperties: true
+      properties:
+        max_active_loans: {type: integer, minimum: 1, maximum: 1000, nullable: true}
+        loan_period_days: {type: integer, minimum: 1, maximum: 365, nullable: true}
+        fine_per_day:
+          nullable: true
+          oneOf:
+            - type: number
+            - type: string
+          example: "0.50"
+    Library:
+      type: object
+      properties:
+        library_id: {type: string, format: uuid, readOnly: true}
+        library_code: {type: string, maxLength: 10, pattern: '^[A-Z0-9]{1,10}$', example: MAIN}
+        name: {type: string, maxLength: 150, example: Greenfield Library}
+        logo: {type: string, nullable: true, description: "An http(s) link or a path starting with /."}
+        url: {type: string, nullable: true, maxLength: 255}
+        primary_color: {type: string, nullable: true, example: '#1E3A5F'}
+        secondary_color: {type: string, nullable: true, example: '#FFFFFF'}
+        enabled_modules: {$ref: '#/components/schemas/EnabledModules'}
+        status: {type: string, enum: [active, inactive]}
+        created_at: {type: string, format: date-time, readOnly: true}
+    LibraryWrite:
+      type: object
+      required: [library_code, name]
+      properties:
+        library_code: {type: string, maxLength: 10, description: "1 to 10 letters or digits; saved in capitals. Can't change after creation (on update, send the current code)."}
+        name: {type: string, maxLength: 150, description: "Unique (any case)."}
+        logo: {type: string, nullable: true, maxLength: 500}
+        url: {type: string, nullable: true, maxLength: 255, description: "Unique. Blank is saved as null."}
+        primary_color: {type: string, nullable: true, description: 'Hex colour like #1E3A5F or #FFF.'}
+        secondary_color: {type: string, nullable: true}
+        enabled_modules: {$ref: '#/components/schemas/EnabledModules'}
+        status: {type: string, enum: [active, inactive], default: active}
+    LibraryPatch:
+      type: object
+      description: Any fields of LibraryWrite. `library_code`, if sent, must equal the current code.
+      properties:
+        library_code: {type: string}
+        name: {type: string, maxLength: 150}
+        logo: {type: string, nullable: true}
+        url: {type: string, nullable: true}
+        primary_color: {type: string, nullable: true}
+        secondary_color: {type: string, nullable: true}
+        enabled_modules: {$ref: '#/components/schemas/EnabledModules'}
+        status: {type: string, enum: [active, inactive]}
+
+    # ---------- books
+    Book:
+      type: object
+      properties:
+        book_id: {type: string, format: uuid, readOnly: true}
+        title: {type: string, maxLength: 1000}
+        subtitle: {type: string, nullable: true}
+        authors: {type: string, maxLength: 255, example: 'Chinua Achebe'}
+        publication_year: {type: integer, nullable: true, example: 1958}
+        genre: {type: string, nullable: true}
+        description: {type: string, nullable: true}
+        isbn_13: {type: string, nullable: true, example: '9780385474542'}
+        isbn_10: {type: string, nullable: true, example: '0385474547'}
+        cover_image: {type: string, nullable: true, description: "An http(s) link."}
+        created_at: {type: string, format: date-time, readOnly: true}
+    BookWrite:
+      type: object
+      required: [title, authors]
+      properties:
+        title: {type: string, maxLength: 1000}
+        subtitle: {type: string, maxLength: 255, nullable: true}
+        authors: {type: string, maxLength: 255}
+        publication_year: {type: integer, nullable: true, description: "From 1 to next year."}
+        genre: {type: string, maxLength: 100, nullable: true}
+        description: {type: string, nullable: true}
+        isbn_13: {type: string, nullable: true, description: "13 digits; spaces and dashes are removed. Unique."}
+        isbn_10: {type: string, nullable: true, description: "10 characters (digits or X); spaces and dashes are removed. Unique."}
+        cover_image: {type: string, nullable: true, description: "An http(s) link."}
+    BookPatch:
+      type: object
+      properties:
+        title: {type: string, maxLength: 1000}
+        subtitle: {type: string, nullable: true}
+        authors: {type: string, maxLength: 255}
+        publication_year: {type: integer, nullable: true}
+        genre: {type: string, nullable: true}
+        description: {type: string, nullable: true}
+        isbn_13: {type: string, nullable: true}
+        isbn_10: {type: string, nullable: true}
+        cover_image: {type: string, nullable: true}
+    BookStats:
+      type: object
+      properties:
+        total_books: {type: integer}
+        publication_year:
+          type: object
+          properties:
+            earliest: {type: integer, nullable: true}
+            latest: {type: integer, nullable: true}
+            average: {type: number, nullable: true, example: 1994.3}
+        books_by_genre:
+          type: array
+          description: The 50 biggest genres, biggest first.
+          items:
+            type: object
+            properties:
+              genre: {type: string, nullable: true}
+              count: {type: integer}
+        books_by_genre_complete: {type: boolean, description: "false when there are more than 50 genres."}
+        data_completeness:
+          type: object
+          properties:
+            missing_isbn_13: {type: integer}
+            missing_isbn_10: {type: integer}
+            missing_description: {type: integer}
+    BookImportResult:
+      type: object
+      properties:
+        created_count: {type: integer}
+        duplicate_count: {type: integer}
+        duplicate_rows:
+          type: array
+          items:
+            type: object
+            properties:
+              row: {type: integer}
+              reason: {type: string}
+        failed_count: {type: integer}
+        failed_rows:
+          type: array
+          items:
+            type: object
+            properties:
+              row: {type: integer}
+              errors: {$ref: '#/components/schemas/ValidationErrors'}
+
+    # ---------- members
+    Member:
+      type: object
+      properties:
+        member_id: {type: string, format: uuid, readOnly: true}
+        library: {type: string, format: uuid, description: "The member's library id."}
+        membership_no: {type: string, readOnly: true, example: 3FA85F64-000042}
+        name: {type: string, maxLength: 120}
+        email: {type: string, maxLength: 255}
+        phone_number: {type: string, maxLength: 20}
+        address: {type: string, nullable: true, maxLength: 255}
+        status: {type: string, enum: [active, inactive]}
+        gender: {type: string, enum: [male, female]}
+        membership_type: {type: string, enum: [student, normal]}
+        created_at: {type: string, format: date-time, readOnly: true}
+    MemberWrite:
+      type: object
+      required: [library, name, email, phone_number]
+      properties:
+        library: {type: string, format: uuid, description: "The library id. Librarians: must be your own. Can never change after creation."}
+        name: {type: string, maxLength: 120}
+        email: {type: string, maxLength: 255, description: "Unique within the library (any case)."}
+        phone_number: {type: string, maxLength: 20, description: "Unique within the library."}
+        address: {type: string, nullable: true, maxLength: 255}
+        gender: {type: string, enum: [male, female], default: female}
+        membership_type: {type: string, enum: [student, normal], default: normal}
+        status: {type: string, enum: [active, inactive], description: "Ignored on create (always inactive). On update only `inactive` can be set."}
+    MemberPatch:
+      type: object
+      properties:
+        name: {type: string, maxLength: 120}
+        email: {type: string, maxLength: 255}
+        phone_number: {type: string, maxLength: 20}
+        address: {type: string, nullable: true}
+        gender: {type: string, enum: [male, female]}
+        membership_type: {type: string, enum: [student, normal]}
+        status: {type: string, enum: [inactive], description: "Only inactive; activation goes through the email link."}
+    MemberStats:
+      type: object
+      properties:
+        total_members: {type: integer}
+        by_status:
+          type: object
+          properties:
+            active: {type: integer}
+            inactive: {type: integer}
+        by_gender:
+          type: object
+          properties:
+            male: {type: integer}
+            female: {type: integer}
+        by_membership_type:
+          type: object
+          properties:
+            student: {type: integer}
+            normal: {type: integer}
+    MemberImportResult:
+      type: object
+      properties:
+        created_count: {type: integer}
+        created:
+          type: array
+          description: Membership numbers of the new members.
+          items: {type: string}
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              row: {type: integer}
+              errors: {$ref: '#/components/schemas/ValidationErrors'}
+
+    # ---------- book copies
+    CopyStatus:
+      type: string
+      enum: [available, checked_out, reserved, lost, damaged, unavailable]
+      description: "`checked_out` and `reserved` are set only by loans and reservations."
+    CopyCondition:
+      type: string
+      enum: [new, good, fair, poor, damaged]
+    BookCopy:
+      type: object
+      properties:
+        id: {type: string, format: uuid, readOnly: true}
+        library: {type: string, format: uuid}
+        library_name: {type: string, readOnly: true}
+        book: {type: string, format: uuid}
+        book_title: {type: string, readOnly: true}
+        barcode: {type: string, maxLength: 100}
+        status: {$ref: '#/components/schemas/CopyStatus'}
+        condition: {$ref: '#/components/schemas/CopyCondition'}
+        shelf_location: {type: string, nullable: true, maxLength: 100}
+        acquired_at: {type: string, format: date-time, nullable: true}
+        created_at: {type: string, format: date-time, readOnly: true}
+    BookCopyCreate:
+      type: object
+      required: [library, book]
+      properties:
+        library: {type: string, format: uuid}
+        book: {type: string, format: uuid}
+        barcode: {type: string, maxLength: 100, description: "Leave out to make one automatically. Not allowed with quantity > 1."}
+        quantity: {type: integer, minimum: 1, maximum: 500, default: 1}
+        status: {type: string, enum: [available, damaged, lost, unavailable], default: available}
+        condition: {$ref: '#/components/schemas/CopyCondition'}
+        shelf_location: {type: string, maxLength: 100, nullable: true}
+        acquired_at: {type: string, format: date-time, nullable: true, description: "Defaults to now."}
+    BookCopyUpdate:
+      type: object
+      properties:
+        status: {type: string, enum: [available, damaged, lost, unavailable]}
+        condition: {$ref: '#/components/schemas/CopyCondition'}
+        shelf_location: {type: string, nullable: true, maxLength: 100}
+        acquired_at: {type: string, format: date-time, nullable: true}
+    BookCopyBulkUpdateItem:
+      type: object
+      required: [id]
+      description: Send `id` and at least one other field.
+      properties:
+        id: {type: string, format: uuid}
+        status: {type: string, enum: [available, damaged, lost, unavailable]}
+        condition: {$ref: '#/components/schemas/CopyCondition'}
+        shelf_location: {type: string, nullable: true, maxLength: 100}
+        acquired_at: {type: string, format: date-time, nullable: true}
+    BookCopyStats:
+      type: object
+      properties:
+        total_copies: {type: integer}
+        by_status:
+          type: object
+          description: One count per copy status.
+          additionalProperties: {type: integer}
+          example: {available: 120, checked_out: 34, reserved: 3, lost: 1, damaged: 2, unavailable: 0}
+        by_condition:
+          type: object
+          additionalProperties: {type: integer}
+          example: {new: 80, good: 60, fair: 15, poor: 3, damaged: 2}
+        by_library:
+          type: array
+          items:
+            type: object
+            properties:
+              library_id: {type: string, format: uuid}
+              library_name: {type: string}
+              count: {type: integer}
+        copies_acquired_last_30_days: {type: integer}
+        copies_missing_shelf_location: {type: integer}
+
+    # ---------- loans
+    LoanStatus:
+      type: string
+      enum: [active, returned, overdue, lost]
+      description: "`overdue` is set by a nightly job; `is_overdue` is always current."
+    BorrowTransaction:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        book_copy: {type: string, format: uuid}
+        barcode: {type: string}
+        book_title: {type: string}
+        member: {type: string, format: uuid}
+        member_name: {type: string}
+        borrowed_at: {type: string, format: date-time}
+        due_date: {type: string, format: date-time}
+        returned_at: {type: string, format: date-time, nullable: true}
+        status: {$ref: '#/components/schemas/LoanStatus'}
+        fine_amount: {type: string, description: "Decimal as a string (KES).", example: '12.50'}
+        fine_waived: {type: boolean}
+        is_overdue: {type: boolean, description: "Not returned and past the due date."}
+        days_overdue: {type: integer, description: "Whole days late (until now, or until the return)."}
+        created_at: {type: string, format: date-time}
+    CheckoutRequest:
+      type: object
+      required: [book_copy, member]
+      properties:
+        book_copy: {type: string, format: uuid}
+        member: {type: string, format: uuid}
+        borrowed_at: {type: string, format: date-time, description: "Defaults to now."}
+        due_date: {type: string, format: date-time, description: "Defaults to borrowed_at + the library's loan period."}
+    BatchCheckoutRequest:
+      type: object
+      required: [member, book_copies]
+      properties:
+        member: {type: string, format: uuid}
+        book_copies:
+          type: array
+          minItems: 1
+          description: Copy ids, each at most once.
+          items: {type: string, format: uuid}
+        borrowed_at: {type: string, format: date-time}
+        due_date: {type: string, format: date-time}
+    ReturnRequest:
+      type: object
+      properties:
+        returned_at: {type: string, format: date-time, description: "Defaults to now. Not before borrowed_at, not in the future."}
+        condition: {$ref: '#/components/schemas/CopyCondition'}
+    BatchReturnRequest:
+      type: object
+      required: [transactions]
+      properties:
+        returned_at: {type: string, format: date-time, description: "One date for all; defaults to now."}
+        transactions:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [id]
+            properties:
+              id: {type: string, format: uuid, description: "Loan id."}
+              condition: {$ref: '#/components/schemas/CopyCondition'}
+    LoanCorrection:
+      type: object
+      properties:
+        borrowed_at: {type: string, format: date-time}
+        due_date: {type: string, format: date-time}
+        returned_at: {type: string, format: date-time, nullable: true}
+        status: {$ref: '#/components/schemas/LoanStatus'}
+        fine_waived: {type: boolean, description: "true waives the fine (sets it to 0); false recalculates it."}
+    LoanCorrectionResponse:
+      type: object
+      description: The loan after the correction (a shorter shape than BorrowTransaction).
+      properties:
+        id: {type: string, format: uuid}
+        book_copy: {type: string, format: uuid}
+        member: {type: string, format: uuid}
+        borrowed_at: {type: string, format: date-time}
+        due_date: {type: string, format: date-time}
+        returned_at: {type: string, format: date-time, nullable: true}
+        status: {$ref: '#/components/schemas/LoanStatus'}
+        fine_amount: {type: string, example: '0.00'}
+        fine_waived: {type: boolean}
+        created_at: {type: string, format: date-time}
+    LoanBulkUpdateItem:
+      type: object
+      required: [id]
+      properties:
+        id: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/LoanStatus'}
+        due_date: {type: string, format: date-time}
+        returned_at: {type: string, format: date-time, nullable: true}
+        fine_waived: {type: boolean}
+    LoanStats:
+      type: object
+      properties:
+        total_transactions: {type: integer}
+        by_status:
+          type: object
+          properties:
+            active: {type: integer}
+            returned: {type: integer}
+            overdue: {type: integer}
+            lost: {type: integer}
+        currently_borrowed: {type: integer}
+        currently_overdue: {type: integer}
+
+    # ---------- reservations
+    ReservationStatus:
+      type: string
+      enum: [waiting, reserved, checked_out, cancelled, expired]
+      description: |
+        * `waiting`: on the waiting list.
+        * `reserved`: a copy is held for the member until `expires_at`.
+        * `checked_out`: the member borrowed the held copy.
+        * `cancelled` / `expired`: closed.
+    Reservation:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        book: {type: string, format: uuid}
+        book_title: {type: string}
+        library: {type: string, format: uuid}
+        book_copy: {type: string, format: uuid, nullable: true, description: "The held copy (only when reserved)."}
+        book_copy_barcode: {type: string, nullable: true}
+        member: {type: string, format: uuid}
+        member_name: {type: string}
+        status: {$ref: '#/components/schemas/ReservationStatus'}
+        reserved_at: {type: string, format: date-time, nullable: true}
+        expires_at: {type: string, format: date-time, nullable: true}
+        queue_position: {type: integer, nullable: true, description: "Place on the waiting list (1 = next). null unless waiting."}
+
+    # ---------- inventory
+    Inventory:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        library_id: {type: string, format: uuid}
+        library_name: {type: string}
+        library_code: {type: string}
+        book_id: {type: string, format: uuid}
+        book_title: {type: string}
+        book_authors: {type: string}
+        book_isbn_13: {type: string, nullable: true}
+        book_isbn_10: {type: string, nullable: true}
+        total_copies: {type: integer}
+        available_copies: {type: integer}
+        borrowed_copies: {type: integer}
+        reserved_copies: {type: integer}
+        updated_at: {type: string, format: date-time}
+
+    # ---------- paginated wrappers
+    PaginatedUsers:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            results: {type: array, items: {$ref: '#/components/schemas/User'}}
+    PaginatedLibraries:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            results: {type: array, items: {$ref: '#/components/schemas/Library'}}
+    PaginatedBooks:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            results: {type: array, items: {$ref: '#/components/schemas/Book'}}
+    PaginatedMembers:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            results: {type: array, items: {$ref: '#/components/schemas/Member'}}
+    PaginatedBookCopies:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            results: {type: array, items: {$ref: '#/components/schemas/BookCopy'}}
+    PaginatedLoans:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            results: {type: array, items: {$ref: '#/components/schemas/BorrowTransaction'}}
+    PaginatedReservations:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            results: {type: array, items: {$ref: '#/components/schemas/Reservation'}}
+    PaginatedInventory:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          properties:
+            results: {type: array, items: {$ref: '#/components/schemas/Inventory'}}
